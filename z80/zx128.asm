@@ -253,6 +253,7 @@ lk_put: ld (LASTK),hl
         ret
 lkhold: db 0
         include "panelhi.inc"   ; the panel's parts here (panel.inc's)
+        include "d2ret.inc"     ; DISPLAY-2's return with a key
 hiend:
 pic_q:   equ $F800              ; the picture's queue (vdcpic.inc), 3 bytes a
                                 ; run: in common RAM, page aligned (the own

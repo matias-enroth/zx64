@@ -11,6 +11,7 @@
 - [The test programs](#the-test-programs)
 - [zx128vic](#zx128vic)
 - [zx128](#zx128)
+- [On an Ultimate device](#on-an-ultimate-device)
 - [Troubleshooting](#troubleshooting)
 - [The source](#the-source)
 
@@ -21,12 +22,12 @@ next to the C64's 6510 so the C64 could run CP/M, and C64 CP/M is often
 called the worst CP/M port there was: slow, short of memory, little
 software, and disks no other CP/M machine of the day could read. The
 cartridge is rare now, and notoriously picky about the C64 it's plugged
-into. On about seven C64s, breadbins and C64Cs alike, replicas of Dirk
-Wouters's (DL2DW) design either don't start CP/M at all or crash after a
-few minutes.
+into. On about seven tested C64s, breadbins and C64Cs alike, replicas of
+Dirk Wouters's (DL2DW) design either don't start CP/M at all or crash
+after a few minutes.
 
-On a C64 Reloaded MK2, the same cards are rock solid. That is
-the machine zx64 is tested on: see
+On a C64 Reloaded MK2 or a Commodore 64 Ultimate, however, the same
+cards are rock solid. Those are the machines zx64 is tested on: see
 [The hardware](#the-hardware).
 
 The cartridge's trick is a single register: one write to it stops the
@@ -38,7 +39,7 @@ with them. Unless you bring your own operating system.
 The ZX81's is 8K: BASIC, the editor, the display, the keyboard and tape,
 written for a Z80 and almost nothing else. Most of what the ZX81's ULA
 did in hardware, a C64 can do with its VIC, its CIA and some help from
-the 6510. zx64 runs that ROM, with eleven routines patched, and the C64
+the 6510. zx64 runs that ROM, with thirteen routines patched, and the C64
 becomes a ZX81.
 
 The flop had a lucky sequel. Commodore promised that the C128 would run
@@ -78,7 +79,7 @@ Z80 still reaches all 64K: its top 4K is the C64's bottom 4K. Addresses
 in this manual are the Z80's, as the monitor shows them.
 
 <p align="center">
-  <img src="img/memory-map.svg" width="80%" alt="Memory as the Z80 sees it: 0000 the ZX81 ROM, 2000 zx64, 3000 zx64mon, 4000 the ZX81's 16K, 8000 16K more in 32K mode, C000 the C64's I/O chips, D000 the VIC's screen, the ZX81 font and zx64's second part, E000 zx64mon's second part, F000 the 6510's own memory, its loader and the monitor's screen; C64 addresses are $1000 higher">
+  <img src="img/memory-map.svg" width="80%" alt="Memory as the Z80 sees it: 0000 the ZX81 ROM, 2000 zx64, 3000 zx64mon, 4000 the ZX81's 16K, 8000 16K more in 32K mode, C000 the C64's I/O chips with the ZX81 font in the RAM under them, D000 the VIC's screen and zx64's second part, E000 zx64mon's second part, F000 the 6510's own memory, its loader and the monitor's screen; C64 addresses are $1000 higher">
 </p>
 
 ### The picture
@@ -139,7 +140,9 @@ command and the name in a mailbox and writes `$DE00`. The
 top row, and switches back. The monitor's disk commands go the same way.
 It reads by JiffyDOS when the drive answers to it, with its own code for
 the serial bus: about seven times as fast as the kernal. Otherwise, and
-for writing, it uses the C64's kernal.
+for writing, it uses the C64's kernal. On a C64 Ultimate it reads
+through the Ultimate's own DOS: see [On an Ultimate
+device](#on-an-ultimate-device).
 
 ### What zx64 changes in the ROM
 
@@ -155,6 +158,7 @@ broken. The rest of the ROM runs as Sinclair wrote it.
 - **LOAD and SAVE:** the disk instead of the tape.
 - **The printer:** skipped. The **reset:** an `OUT` that only made sense
   on the ZX81 is gone.
+- **The RAM check** at the start: by `LDIR`, nearly a second faster.
 
 The monitor's `D` shows them in place: see [Reading the ROM](#reading-the-rom).
 
@@ -179,7 +183,8 @@ zx64 works on these machines:
 
 - [C64 Reloaded MK2](https://wiki.icomp.de/wiki/C64_reloaded_mk2)
   (Individual Computers). Its USB serial link reads the C64's memory.
-- Commodore 64 Ultimate, with [zx64.cfg](../extras/ultimate/README.md#zx64cfg-zx64-on-a-c64-ultimate)'s
+- [Commodore 64 Ultimate](https://commodore.net/store/commodore64), with
+  [zx64.cfg](../extras/ultimate/README.md#zx64cfg-zx64-on-a-c64-ultimate)'s
   settings. Its network link reads the C64's memory.
 
 With:
@@ -258,6 +263,9 @@ JiffyDOS, like an SD2IEC, the ZX81 is ready about 10 seconds after
 `RUN`, with the monitor already loaded, so F5 opens it at once. Other
 drives load the kernal's way, in about half a minute, and F5 loads the
 monitor the first time.
+
+On a C64 Ultimate, zx64 can load through the Ultimate's own DOS: see
+[On an Ultimate device](#on-an-ultimate-device).
 
 In VICE: `make vice`, and set the keyboard mapping to positional.
 
@@ -396,26 +404,26 @@ ends.
 
 | Command | What it does | Example |
 |---|---|---|
-| `M s [e]` | Shows memory, 8 bytes a line, with their ZX81 characters. `M` alone goes on. | `M 4000` |
-| `D s [e]` | Disassembles. `D` alone goes on. | `D 0038` |
 | `A a text` | Assembles one instruction at `a`, and offers the next address. | `A 4082 RET` |
 | `B [a]` | Sets a breakpoint at `a`, or takes it off again; four at most. `B` alone lists them. | `B 4089` |
-| `S` | Steps one instruction. RETURN steps again. | `S` |
-| `G [a]` | Carries on, or from `a`. `X` does the same. | `G` |
-| `R` | Shows the registers, on lines you can change. | `R` |
-| `V` | Shows the ZX81's system variables. On the C128 only. | `V` |
-| `: a b ...` | Stores bytes, and ZX81 text between `'`s. | `:4082 3E 01` |
-| `F s e b` | Fills a range with a byte. | `F 7000 70FF 00` |
-| `T s e d` | Copies a range to `d`; overlapping is fine. | `T 4000 40FF 7000` |
 | `C s e d` | Compares a range with the one at `d`. | `C 4000 40FF 7000` |
+| `D s [e]` | Disassembles. `D` alone goes on. | `D 0038` |
+| `F s e b` | Fills a range with a byte. | `F 7000 70FF 00` |
+| `G [a]` | Carries on, or from `a`. `X` does the same. | `G` |
 | `H s e b ...` | Hunts for bytes, or for ZX81 text after a `'`. | `H 0 1FFF 'PRIN` |
-| `= n` | Shows a number in hex, decimal and binary. `+n` is decimal, `%n` binary. | `= +16514` |
+| `L "NAME" [a]` | Loads a program, as `LOAD`; with `a`, any file to `a`. | `L "HELLO"` |
+| `M s [e]` | Shows memory, 8 bytes a line, with their ZX81 characters. `M` alone goes on. | `M 4000` |
+| `R` | Shows the registers, on lines you can change. | `R` |
+| `S` | Steps one instruction. RETURN steps again. | `S` |
+| `T s e d` | Copies a range to `d`; overlapping is fine. | `T 4000 40FF 7000` |
+| `V` | Shows the ZX81's system variables. | `V` |
+| `W "NAME" [s e]` | Saves the program, as `SAVE`; with `s e`, that range as a file. | `W "ROM" 0 1FFF` |
 | `Z n` | Makes line 1 a `REM` of `n` bytes, for machine code. | `Z 17` |
 | `$` | Lists the disk's directory. | `$` |
-| `L "NAME" [a]` | Loads a program, as `LOAD`; with `a`, any file to `a`. | `L "HELLO"` |
-| `W "NAME" [s e]` | Saves the program, as `SAVE`; with `s e`, that range as a file. | `W "ROM" 0 1FFF` |
-| `@[cmd]` | Shows the drive's status, or sends it a command. | `@S:ROM` |
+| `: a b ...` | Stores bytes, and ZX81 text between `'`s. | `:4082 3E 01` |
+| `= n` | Shows a number in hex, decimal and binary. `+n` is decimal, `%n` binary. | `= +16514` |
 | `?` | Shows the help, with examples. | `?` |
+| `@[cmd]` | Shows the drive's status, or sends it a command. | `@S:ROM` |
 
 F5 works wherever zx64 reads the keyboard: always in SLOW mode, and in
 FAST mode at the prompt and between BASIC statements. Nothing can
@@ -560,7 +568,7 @@ The ROM is RAM here, readable and writable like the rest. `D` shows
 zx64's patches in place:
 
 <p align="center">
-  <img src="img/shot-mon-rom.png" width="70%" alt="D 0000: five NOPs and JP $03CB; D 0038: JP $2000; D 0277: CALL $2190, JP $0229">
+  <img src="img/shot-mon-rom.png" width="70%" alt="D 0000: five NOPs and JP $03CB; D 0038: JP $2000; D 0277: CALL $219E, JP $0229">
 </p>
 
 - `0038`, the ZX81's INT, is `JP $2000`: zx64's interrupt, once a frame.
@@ -727,14 +735,21 @@ or the cartridge.
 Any drive works, a 1571 fastest. What has been seen working is in
 [testing.md](testing.md).
 
+On an Ultimate-II+, put the d64 in a `zx64` folder at the top of its
+USB stick or SD card and mount it from there, with the Command Interface
+and the REU on: the ZX81 is ready about 5 s after the reset, and games
+load in a second or two. See [On an Ultimate device](#on-an-ultimate-device).
+
 zx128vic and zx128 are tested on this setup:
 
 - A flat PAL C128.
-- A [1541 Ultimate-II+](https://www.c64-wiki.com/wiki/1541_Ultimate-II)
+- An [Ultimate-II+](https://ultimate64.com/Main_products)
   as the disk drive and as a cartridge for the ROM builds. Its network
   link runs tests on the C128 from another computer
   ([ultimate.py](../extras/ultimate/)).
 - A real 1571.
+- A [One ROM](https://onerom.org/) in U36, the function ROM socket,
+  holding both zx128 and zx128vic.
 - c0pperdragon's [RF modulator replacement](https://github.com/c0pperdragon/C64-Video-Enhancement/blob/master/analog_only/README.md),
   for a cleaner 40-column picture.
 - A [SaRuMan-VDC](https://www.protovision.games/wordpress/2020/02/28/64k-vdc-ram-upgrade-for-your-c128/):
@@ -748,11 +763,12 @@ Other setups may work; reports are welcome.
 
 <p align="center">
   <img src="img/setup128.jpg" width="49%" alt="A C128 with the Medusa upscaler on it and the Ultimate cartridge plugged in at the back, Mazogs on zx128's 80-column screen behind them">
-  <img src="img/inside128.jpg" width="49%" alt="Inside the C128: zx128 on an EPROM among the ROMs; in the shield the two video chips under heat spreaders, the 80-column one raised on the SaRuMan-VDC; the RF modulator's replacement board at the right">
+  <img src="img/inside128.jpg" width="49%" alt="Inside the C128: three One ROM boards lit in the ROM sockets; in the shield the two video chips under aluminium heat spreaders, the 80-column one raised on the SaRuMan-VDC; the RF modulator's replacement board at the right">
 </p>
 
-The setup, running zx128; and inside the C128: zx128 on its EPROM, the
-SaRuMan-VDC under the 80-column chip, and the RF modulator replacement.
+The setup, running zx128; and inside the C128: One ROMs in the ROM
+sockets, U36's with zx128 and zx128vic, the SaRuMan-VDC under the
+80-column chip, and the RF modulator replacement.
 
 ### Using it
 
@@ -770,9 +786,11 @@ Printable overlay: [keyboard128.pdf](keyboard128.pdf). Keyboard viewer,
 to open locally: `docs/keyboard.html?c128`.
 
 **The disk.** `LOAD` and `SAVE` go through the C128's kernal, on the
-drive zx128vic started from, with the loading bar on the top row.
+drive zx128vic started from, with the loading bar on the top row; on an
+Ultimate-II+, `LOAD` can read through its DOS (see [On an Ultimate
+device](#on-an-ultimate-device)).
 
-**The monitor** has one more command, `V`: the ZX81's system variables
+**The monitor**'s `V`, as on zx64, shows the ZX81's system variables
 that say where things are in memory, such as D_FILE, VARS and RAMTOP,
 and FRAMES. `V` only reads them; `:` changes one: `:4004 00 80` makes
 RAMTOP `$8000`.
@@ -967,7 +985,9 @@ or `build/zx128vic.rom` into a 27C256 EPROM with a programmer such as
 the TL866II+. It goes in the internal function ROM socket, U36 on the
 flat C128, with its notch the same way as the C128's other ROMs.
 Switched on, the ZX81 is there in seconds:
-[see it on the real C128](img/demo128.mp4).
+[see it on the real C128](img/demo128.mp4). Or use a
+[One ROM](https://onerom.org/): a board in the ROM's place, programmed
+over USB, easier to update than an EPROM, and it can hold both builds.
 
 <p align="center">
   <img src="img/eprom128.jpg" width="60%" alt="The EPROM labelled zx128 1.2 in U36, between the C128's own ROMs">
@@ -980,7 +1000,46 @@ C128's kernal, which uses a 1571's fast burst mode by itself. `LOAD`
 reads the whole file in one go into the 8502's half of memory and then
 copies it across, which is faster even without burst. On zx128 the bar
 and the messages are on the panel, which says the 8502 has the machine
-meanwhile; on zx128vic, on the top row.
+meanwhile; on zx128vic, on the top row. On an Ultimate-II+, the 8502
+can read through the Ultimate's DOS instead: see [On an Ultimate
+device](#on-an-ultimate-device).
+
+## On an Ultimate device
+
+Ultimate devices, the Ultimate-II+ cartridge and the C64 Ultimate among
+them, run much the same firmware, with a DOS of its own that reads
+files straight from the USB stick or SD card, much faster than a drive
+on the serial bus. zx64, zx128 and zx128vic can use it when
+the Ultimate's Command Interface is on; on a C64 Ultimate,
+[zx64.cfg](../extras/ultimate/README.md#zx64cfg-zx64-on-a-c64-ultimate)
+turns it on. Neither the drive nor the Ultimate tells the computer which
+d64 is mounted, so each build looks for itself in one place: its d64 in
+a `zx64` folder at the top of a USB stick or the SD card. While the disk
+in the drive is that file, the boot, `LOAD`, the monitor's `L` and F7's
+ROM read from it through the Ultimate, and on zx64 F5's monitor files
+too. With another disk in the drive, and for writing, the drive is used
+as usual.
+
+With the REU on, the Ultimate puts the file into the REU, and the 6510
+(the 8502 on a C128) copies it from there into memory in one go: the
+ZX81 is ready a few seconds after `RUN` or the reset, and games load in
+a second or two. Without the REU, the file comes a byte at a time, still
+faster than the drive.
+
+> [!WARNING]
+> This overwrites the REU's first 64K: anything kept there is lost.
+
+On a C64 Ultimate, disks can be swapped in the menu while zx64 runs. On
+a C128, the Ultimate-II+'s menu doesn't work while zx128 or zx128vic
+runs: mount the disk before starting it.
+
+<p align="center">
+  <img src="img/u64menu.png" width="49%" alt="The C64 Ultimate's menu in /USB1/zx64/: README.txt, zx64.cfg and zx64.d64">
+  <img src="img/u2menu.png" width="49%" alt="The Ultimate-II+'s menu on the C128, in /USB0/zx64/: zx128.d64 and zx128vic.d64">
+</p>
+
+The `zx64` folder in the menu: on the C64 Ultimate, from `make
+ultimate`'s zip; on the Ultimate-II+, with zx128.d64 and zx128vic.d64.
 
 ## Troubleshooting
 
@@ -991,6 +1050,11 @@ meanwhile; on zx128vic, on the top row.
 - **"NO Z80: ZX64 NEEDS THE C64 CP/M CARTRIDGE."** zx64 found no Z80:
   no cartridge, or it isn't seated. On a C64 Ultimate: its settings
   aren't loaded, or the disk was started with Run Disk
+  ([zx64.cfg](../extras/ultimate/README.md#zx64cfg-zx64-on-a-c64-ultimate)).
+- **The ZX81's keys are dead after a visit to a C64 Ultimate's menu**,
+  the F-keys still working. The menu froze the C64, and the CP/M
+  cartridge's Z80 lost a byte as it got the bus back. On HDMI, set the
+  Ultimate's Interface Type to `Overlay on HDMI`
   ([zx64.cfg](../extras/ultimate/README.md#zx64cfg-zx64-on-a-c64-ultimate)).
 - **"ZX64 NOT LOADED"** after `RUN`: the disk has the boot file, `ZX81`,
   but not `ZX64`, or there was a disk error. Copy zx64's four
@@ -1009,6 +1073,10 @@ meanwhile; on zx128vic, on the top row.
   aren't on the drive zx64 booted from. **"ZX64MON: OTHER ZX64"**: they
   are, but from another build of zx64, which would crash; put the ones
   from this build's `build/zx64.d64` there.
+- **An Ultimate device loads at the drive's speed.** The disk in the drive
+  isn't the build's own d64 from a `zx64` folder at the top of the
+  stick or SD card, or the Command Interface is off
+  ([On an Ultimate device](#on-an-ultimate-device)).
 - **Typing in VICE gives the wrong keys.** Set VICE's keyboard mapping
   to positional.
 
@@ -1042,8 +1110,10 @@ meanwhile; on zx128vic, on the top row.
 | `z80/zx128.asm`, `z80/zx128vic.asm` | the same for the C128: zx128 and zx128vic |
 | `z80/*.inc` | what they share: the keyboard, the ROM patches, the pictures, the panel |
 | `z80/mon.asm` | zx64mon, the monitor of all three |
-| `c64/boot.asm` | the 6510 side: boot, VIC setup, disk I/O |
+| `c64/stub.asm` | the boot file: loads zx64, sets up the VIC, starts the Z80 |
+| `c64/boot.asm` | the 6510 side: disk I/O |
 | `c128/boot128.asm` | the 8502 side of both C128 builds |
+| `c128/uboot.asm` | the boot sector's loader, through an Ultimate's DOS |
 | `c128/from.asm` | the function ROM's start: the unpacker |
 | `tools/build.py` | patches the ROM, assembles, builds the d64s and ROMs |
 | `tools/pcheck.py` | checks `.p` files for what won't work |

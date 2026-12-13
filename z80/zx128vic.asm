@@ -209,6 +209,7 @@ KPFAST:  equ 1                 ; (k2scan.inc: a key at a time: quicker)
         include "k2scan.inc"    ; the C128's keypad and cursor keys, for scan
                                 ; (and k2keys, for the monitor's k2mon)
         include "vidpal.inc"    ; PAL or NTSC (zentry_more), SPEED's {vidpal}
+        include "d2ret.inc"     ; DISPLAY-2's return with a key
 hiend:
 
 ; ---------------------------------------------------------------- common RAM

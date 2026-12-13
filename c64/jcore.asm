@@ -23,8 +23,8 @@
 ;   leave room.
 ;
 ; build.py puts it in the boot file at $3E00, the keyboard page and the
-; mailbox, which don't matter at the start: jinst there, run once by start
-; (c64/boot.asm) before it sets the mailbox up and the Z80 has the pages,
+; mailbox, which don't matter at the start: jinst there, run once by the
+; boot file (c64/stub.asm) before it sets the mailbox up and the Z80 has the pages,
 ; copies the three pieces into place. c64/boot.asm
 ; gets these labels from the symbol list build.py has acme write.
 
@@ -45,6 +45,7 @@ JBYTE   = $07                   ; jtalk's TALK byte, as it goes out
 JWAIT   = $08                   ; jget's time-out, in 0.6 s steps; jwd's level
 JSA     = $09                   ; jtalk's secondary address
 JNY     = $0a                   ; 7 less the y-scroll: jget's raster guard
+UBYTE   = $0817                 ; ZX64's ubyte (c64/boot.asm checks it's there)
 
 !ifndef JCORE { JCORE = $3e00 }  ; (c64/stub.asm and extras/jtest/jtest.asm put it elsewhere)
 *= JCORE
@@ -228,15 +229,18 @@ jc2end:
 jimg3:
 !pseudopc $0200 {
 ; A byte of the file jtalk opened, by JiffyDOS or else the kernal's CHRIN
-; (after its CHKIN), ST in JST either way, flags as A. After the last
-; byte or an error, no more: JiffyDOS would wait for one. jget changes X
-; and Y, CHRIN doesn't.
+; (after its CHKIN), or of one opened by an Ultimate's DOS (JFLAG $80:
+; ZX64's ubyte), ST in JST either way, flags as A. After the last byte or
+; an error, no more: JiffyDOS would wait for one. jget changes X and Y,
+; CHRIN and ubyte don't.
 jbyte:  lda JFLAG
         beq +
+        bmi +++                 ; (ubyte stops after the last byte itself)
         lda JST
         and #$42
         bne ++
         jmp jget
++++     jmp UBYTE
 +       jsr CHRIN
         pha
         jsr READST

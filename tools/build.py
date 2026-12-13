@@ -8,8 +8,10 @@ all (the default) builds all three. zx64 writes build/zx64.d64, and the rest in 
              and on a JiffyDOS drive the monitor too, and starts it
   zx64.prg   the 6510 loader at $0801, your ROM (patched) at $1000, the
              Z80 code at $3000 (Z80 $0000 and $2000), the JiffyDOS
-             reader at $3E00 and zx64's second area behind it (start puts
-             both in place: the area at $E500, Z80 ZX64HI)
+             reader at $3E00, and from $4000 the 6510's helpers and, a
+             page on, zx64's second area (the boot file puts them in
+             place: the helpers at $D000, the RAM under the I/O; the area
+             at $E800, Z80 ZX64HI)
   zx64.d64   the boot file and zx64, the monitor (zx64mon, zx64mon2), the test
              programs (progs/*.bas, made into .p files here) and the .p
              files given, as plain PRGs
@@ -47,7 +49,7 @@ Needs GNU z80asm, acme and c1541 (from VICE). The Makefile runs this.
 
 Every ROM patch checks the bytes it replaces, so a ROM other than the
 standard one (8192 bytes, md5 db398d4e4e93a6d4dee3bfe146918219) is refused
-unless it has the same code at all eleven places.
+unless it has the same code at every place patched.
 
     tools/build.py --check-zx64
 
@@ -67,6 +69,7 @@ another --check-zx64 says it skipped them and --bless-zx64 refuses.
 import argparse
 import glob
 import hashlib
+import itertools
 import os
 import re
 import subprocess
@@ -190,7 +193,7 @@ def monkeys_inc():
 
 # The version of all three builds (zx64, zx128, zx128vic): zx64's top row as
 # it starts and the monitors' titles (verstr), zx128vic's greeting, zx128's panel.
-VERSION = "1.2"
+VERSION = "1.3"
 
 # The settings' messages, shown on the top row: the text, then the key.
 # msg_1k, msg_16k and msg_32k must follow each other (F8 counts on it), and
@@ -258,12 +261,22 @@ def msg_db(label, text, key):
                                               + [f"${CHARS[key[1]] | 0x80:02X}" if key else "0"])]
 
 
+# The messages that msgn reaches from the one before (F8's sizes, F2's
+# schemes): each run of them one block for zx64's second area (hfit).
+MSGN_NEXT = {"msg_16k", "msg_32k", "msg_col1", "msg_col2", "msg_col3", "msg_col4", "msg_col5"}
+
+
 def msgs_inc():
     """Each message kept short, ZX81 characters, inverse: its text's length
     and text, then its key's digit (F and the digit; 0: no key). zx64's msgx
-    makes the top row of it, " text ... key ", 32 characters."""
+    makes the top row of it, " text ... key ", 32 characters. Before each
+    message, or run of them (MSGN_NEXT), and each word: an hfit with zx64's
+    bytes (nothing on the C128s, whose texts differ)."""
     out = []
-    for label, text, key in MESSAGES:
+    for i, (label, text, key) in enumerate(MESSAGES):
+        if label not in MSGN_NEXT:
+            run = [MESSAGES[i]] + list(itertools.takewhile(lambda m: m[0] in MSGN_NEXT, MESSAGES[i + 1:]))
+            out.append(f"        hfit {sum(len(t) + 2 for _, t, _ in run)}")
         if label == "msg_col0":
             out.append(f"        if SCHEMES = {len(COLS128)}")
             for lb, tx, ky in COLS128:
@@ -291,6 +304,7 @@ def msgs_inc():
             out.append("        endif")
     for label, word in WORDS:
         assert len(word) == 8, word
+        out.append("        hfit 8")
         out.append(f"{label}:")
         out.append("        db " + ",".join(f"${CHARS[c] | 0x80:02X}" for c in word))
     return "\n".join(out) + "\n"
@@ -400,11 +414,17 @@ def patches(sym):
         (0x0000, "D3 FD", [0x00, 0x00], "reset: OUT ($FD),A, NMI off: not needed"),
         (0x0038, "0D C2 45", jp(sym["irqh"]), "INT: the display line counter -> the raster IRQ"),
         (0x0207, "21 3B 40", jp(sym["slowfast"]), "SLOW/FAST: never start the NMI display"),
+        (0x0260, "C8 05 00", [0xCA, sym["d2ret"] & 0xFF, sym["d2ret"] >> 8],
+         "DISPLAY-2: a key for a program's own call in SLOW mode sets DEBOUNCE"),
         (0x0277, "D3 FF 2A 0C 40 CB", call(sym["frame"]) + jp(0x0229), "DISPLAY-1: the picture -> wait a frame"),
         (0x02BB, "21 FF FF", jp(sym["mykbd"]), "KEYBOARD: read the C64 keyboard"),
         (0x02E7, "FD CB 3B 7E", [0xF3, 0xC9], "SET-FAST: DI, RET - no interrupts, as in FAST mode"),
         (0x02F6, "CD A8 03", jp(sym["mysave"]), "SAVE: to disk"),
         (0x0340, "CD A8 03", jp(sym["myload"]), "LOAD: from disk"),
+        (0x03CB, "60 69 3E 3F 36 02 2B BC 20 FA A7 ED 42 09 23 30 06 35",
+         [0x60, 0x69, 0x7C, 0xD6, 0x40, 0x47, 0x21, 0x00, 0x40, 0x75,
+          0x11, 0x01, 0x40, 0xED, 0xB0, 0xEB, 0x18, 0x05],
+         "RAM-CHECK: $4000 to BC cleared by LDIR (21 T a byte, not 113), RAMTOP = BC+1"),
         (0x04CC, "CC 29 02", [0xCC] + jp(sym["keywait"])[1:], "the editor's key wait: FAST again after it"),
         (0x087B, "AF 5F D3 FB", [0xE1] + jp(0x08DE), "printer: skip it, still clear the buffer"),
         (0x0F46, "3E 7F DB FE", call(sym["brk"]) + [0x00], "BREAK-1: LD A,$7F / IN A,($FE)"),
@@ -425,18 +445,94 @@ def run(*cmd, cwd=None):
     return r.stdout
 
 
+def acme_syms(path):
+    """acme's --symbollist: name -> value."""
+    return {m.group(1): int(m.group(2), 16)
+            for m in re.finditer(r"^\s*(\w+)\s*=\s*\$([0-9a-fA-F]+)", open(path).read(), re.M)}
+
+
 def labels(path):
     return {m.group(1).lower(): int(m.group(2), 16)
             for m in re.finditer(r"^(\w+):\s+equ\s+\$([0-9A-Fa-f]+)", open(path).read(), re.M)}
 
 
-def assemble_z80(src, out, lbl, inc=None):
+def assemble_z80(src, out, lbl, inc=None, lst=None):
     """z80asm src to out, labels to lbl (the .inc files are looked for in inc
-    if given, build/obj and z80/); returns the labels, name (lower case) ->
-    address. (z80asm looks in the -I folders last given first.)"""
+    if given, build/obj and z80/), its listing to lst if given; returns the
+    labels, name (lower case) -> address. (z80asm looks in the -I folders
+    last given first.)"""
     first = ["-I", inc] if inc else []
-    run(Z80ASM, "-I", OBJ, "-I", os.path.join(ROOT, "z80"), *first, "-o", out, f"--label={lbl}", src)
+    run(Z80ASM, "-I", OBJ, "-I", os.path.join(ROOT, "z80"), *first, "-o", out, f"--label={lbl}",
+        *([f"--list={lst}"] if lst else []), src)
     return labels(lbl)
+
+
+def listed_bytes(listing):
+    """(address, end, source line) for each line of a z80asm listing that
+    puts bytes in the output, ds (defs) excepted: its bytes are padding."""
+    rows = []                                     # (address, has bytes, source)
+    for line in listing.splitlines():
+        head, _, src = line.partition("\t")      # "d803 32 0b 2c", tabs, the source
+        f = head.split()
+        if f and re.fullmatch(r"[0-9a-f]{4}", f[0]):
+            rows.append((int(f[0], 16), len(f) > 1, src.lstrip("\t")))
+    out = []
+    for (a, has, src), nxt in zip(rows, rows[1:]):
+        if has and not re.match(r"^\s*(\w+:)?\s*(ds|defs)\b", src, re.I):
+            out.append((a, nxt[0], src.strip()))
+    return out
+
+
+def holes_ok(listing, sym):
+    """Stops the build if any byte of zx64's second area (ZX64HI to hiend)
+    is in a gap: at $xxnn for a port nn in pcheck.GAPS, where a ZX81
+    program's OUT (nn),A writes whatever A is (z80/hw64.inc)."""
+    lo, hi = sym["zx64hi"], sym["hiend"]
+    for a, end, src in listed_bytes(listing):
+        bad = [x for x in range(max(a, lo), min(end, hi)) if x & 0xFF in pcheck.GAPS]
+        if bad:
+            sys.exit(f"zx64's second area has a byte at ${bad[0]:04X} ({src}): $xx{bad[0] & 0xFF:02X} is left "
+                     f"for programs' OUTs (z80/hw64.inc, pcheck.GAPS); a ds past the gap")
+
+
+def hfits_ok(listing, sym):
+    """Stops the build if a block of zx64's second area is longer than the
+    hfit before it says (z80/hw64.inc: then it could run into a gap), or if
+    the code before an hfit could run on into it (into the $FF it may put
+    there): the last thing before each must be a JP or JR without a
+    condition, a RET, or data."""
+    lo, hi = sym["zx64hi"], sym["hiend"]
+    fits = [(int(m.group(1), 16), m.group(2))
+            for m in re.finditer(r"^([0-9a-f]{4})\t+\s*hfit\s+(\S+)", listing, re.M)]
+    fits = [(a, n) for a, n in fits if lo <= a <= hi]
+    for a, n in fits:
+        if not n.isdigit():
+            sys.exit(f"zx64's second area: hfit {n} at ${a:04X}: a decimal number, which build.py checks")
+    fits = [(a, int(n)) for a, n in fits]
+    code = [(a, src) for a, _, src in listed_bytes(listing) if lo <= a < hi]
+    for k, (a, n) in enumerate(fits):
+        end = fits[k + 1][0] if k + 1 < len(fits) else hi
+        blk = [(x, src) for x, src in code if a <= x < end]
+        if blk and end - blk[0][0] > n:
+            sys.exit(f"zx64's second area: the block from ${blk[0][0]:04X} ({blk[0][1].split(';')[0].strip()}) is {end - blk[0][0]} "
+                     f"bytes, but the hfit before it says {n}")
+        last = [src for x, src in code if x < a][-1:]
+        op = re.sub(r"^(\w+:)?\s*", "", last[0].split(";")[0]).split(None, 1) if last else []
+        if op and not (op[0].lower() in ("db", "defb", "dw", "defw", "dm", "defm")
+                       or op[0].lower() in ("ret", "reti", "retn") and len(op) == 1
+                       or op[0].lower() in ("jp", "jr") and "," not in op[1]):
+            sys.exit(f"zx64's second area: {last[0].split(';')[0].strip()} at the end of a block can run on into the hfit "
+                     f"after it (${a:04X})")
+
+
+def gaps_ff(hi, sym):
+    """The second area's bytes with its gaps $FF (a ds there leaves 0): an
+    IN A,($FE) with A = $D8-$DE reads them as no key held."""
+    hi = bytearray(hi)
+    for x in range(sym["zx64hi"], sym["hiend"]):
+        if x & 0xFF in pcheck.GAPS:
+            hi[x - sym["zx64hi"]] = 0xFF
+    return bytes(hi)
 
 
 def patches128(sym):
@@ -472,8 +568,9 @@ def patch_rom(rom, sym, which=patches):
 
 def write_d64(path, files, boot_sector=None, label="zx64,81"):
     """A d64 at path (name,id label) with files, (host path, name on the disk)
-    each, as plain PRGs. boot_sector (256 bytes: a C128 boots from it) goes to
-    track 1 sector 0: written and marked used in
+    each, as plain PRGs. boot_sector (256 bytes a sector: a C128 boots from
+    the first, the kernal reads the rest as its extra blocks) goes to track
+    1 from sector 0: written and marked used in
     the BAM before the first file, so c1541 never gives that sector to one
     (it fills track 1 last, on a nearly full disk)."""
     check_disknames(files)
@@ -481,18 +578,37 @@ def write_d64(path, files, boot_sector=None, label="zx64,81"):
         os.makedirs(d, exist_ok=True)
     args = [C1541, "-format", label, "d64", path]
     if boot_sector is not None:
-        assert len(boot_sector) == 256, len(boot_sector)
-        sect = os.path.join(OBJ, "bootsect.bin")
-        open(sect, "wb").write(boot_sector)
+        n = len(boot_sector) // 256               # the sector and its extra blocks: track 1 from sector 0
+        assert len(boot_sector) == 256 * n and 1 <= n <= 8, len(boot_sector)
+        for i in range(n):
+            sect = os.path.join(OBJ, f"bootsect{i}.bin")
+            open(sect, "wb").write(boot_sector[256 * i:256 * (i + 1)])
+            args += ["-bwrite", sect, "1", str(i)]
         # track 1's BAM entry (18/0 offset 4) is 21 free, FF FF 1F after the
-        # format: now 20 free, sector 0's bit clear
-        args += ["-bwrite", sect, "1", "0", "-bpoke", "18", "0", "4", "20", "254"]
+        # format: now 21 - n free, sectors 0 to n-1's bits clear
+        args += ["-bpoke", "18", "0", "4", str(21 - n), str(0xFF & ~((1 << n) - 1))]
         run(*args)                                # c1541 has its own BAM until it exits: the files in a second run
         args = [C1541, path]
     for host, name in files:
         args += ["-write", host, name]
     if len(args) > 2:
         run(*args)
+
+
+SAVE_ROOM = 20                  # blocks: a d64 with fewer free gets a warning (SAVE needs a
+                                # program's size: 4 blocks for 1K, up to 65 for 16K)
+
+
+def d64_room(path):
+    """"N blocks free" for a d64 built here, from its BAM (18/0, track 18
+    not counted), and a warning on stderr when that's under SAVE_ROOM: the
+    disk is what SAVE writes to, and a full one fails it (report D)."""
+    bam = open(path, "rb").read()[0x16500:0x16600]
+    free = sum(bam[4 * t] for t in range(1, 36) if t != 18)
+    if free < SAVE_ROOM:
+        print(f"warning: {os.path.relpath(path, ROOT)} has {free} blocks free, little room for SAVE "
+              f"(fewer games in games/ leave more)", file=sys.stderr)
+    return f"{free} blocks free"
 
 
 def write_incs(rom):
@@ -572,40 +688,44 @@ def check_disknames(files):
         seen[name] = p
 
 
-JSTAGE = 0x3E00                 # C64: the JiffyDOS reader in ZX64, then zx64's second area,
-JSTAGE_END = 0x4000             # both staged in the keyboard page and the mailbox; zx64mon
-                                # comes to $4000 on a JiffyDOS drive (c64/stub.asm)
+JSTAGE = 0x3E00                 # C64: the JiffyDOS reader in ZX64, staged in the keyboard
+JSTAGE_END = 0x4000             # page and the mailbox; zx64mon comes to $4000 on a
+                                # JiffyDOS drive (c64/stub.asm)
 
 
-def zx64_parts(sym, blob, jlen):
+def zx64_parts(sym, blob):
     """zx64's Z80 code (blob, as z80asm packed it) as its two areas: the core
     (from $2000, to coreend, below KPAGE) and the second area (from ZX64HI,
-    to hiend, below ZX64HIEND), and the C64 address start stages the second
-    area at, behind the JiffyDOS reader (jlen bytes at JSTAGE): it must end by
-    JSTAGE_END. Stops the build past any of those ends."""
+    to hiend, below ZX64HIEND). Stops the build past either end."""
     n = sym["coreend"] - 0x2000
     core, hi = blob[:n], blob[n:]
     if 0x2000 + len(core) > 0x2E00:
         sys.exit(f"Z80 code is {len(core)} bytes: it runs into the keyboard page at $2E00")
+    v = sym.get("vars64", 0)                      # (code past VARS64: z80asm stops at its ds)
+    if [sym.get(n) for n in ("tick", "irqseen", "d1active")] != [v, v + 1, v + 2]:
+        sys.exit(f"zx64's core: tick, irqseen and d1active must be at VARS64 (${v:04X}) on, where frame's "
+                 f"lost bytes are harmless (z80/zx64.asm)")
     if sym["hiend"] > sym["zx64hiend"]:
-        sys.exit(f"zx64's second area ends at ${sym['hiend']:04X}: past ZX64HIEND (${sym['zx64hiend']:04X}), "
-                 f"where the monitor's stack needs room")
+        sys.exit(f"zx64's second area ends at ${sym['hiend']:04X}: past ZX64HIEND (${sym['zx64hiend']:04X})")
     if not hi or sym["zx64hi"] + len(hi) != sym["hiend"]:
         sys.exit(f"zx64's second area: {len(hi)} bytes after the core, but ZX64HI ${sym['zx64hi']:04X} "
                  f"to hiend ${sym['hiend']:04X}")
-    stage = JSTAGE + jlen
-    if stage + len(hi) > JSTAGE_END:
-        sys.exit(f"zx64's second area is {len(hi)} bytes: behind the JiffyDOS reader (${stage:04X}) the boot "
-                 f"file carries {JSTAGE_END - stage}, to ${JSTAGE_END:04X}, where the monitor comes")
-    return bytearray(core), bytes(hi), stage
+    return bytearray(core), bytes(hi)
+
+
+def zx64_at(sym, a):
+    """Where zx64's Z80 address a is in its code as z80asm packed it: the
+    core from $2000, the second area (ZX64HI on) right after it."""
+    return a - 0x2000 if a < sym["coreend"] else a - sym["zx64hi"] + sym["coreend"] - 0x2000
 
 
 def mbuf64_ok(msym, sym):
     """zx64's monitor buffers (MBUF, z80/mon.asm's LINERV to kprev + 8) end
-    below the second area (ZX64HI)."""
-    if msym["kprev"] + 8 > sym["zx64hi"]:
-        sys.exit(f"the monitor's buffers end at ${msym['kprev'] + 8:04X}: into zx64's second area at ZX64HI "
-                 f"(${sym['zx64hi']:04X})")
+    in their page, below the monitor's stack, which simulate.py measures
+    from there."""
+    if msym["kprev"] + 8 > (sym["mbuf"] | 0xFF) + 1:
+        sys.exit(f"the monitor's buffers end at ${msym['kprev'] + 8:04X}: past MBUF's page "
+                 f"(${sym['mbuf']:04X}), toward the monitor's stack")
 
 
 def build_stamp(blob, mon, mon2):
@@ -625,7 +745,10 @@ def build_zx64(rom, games):
     open(os.path.join(OBJ, "zx64-rom.md5"), "w").write(hashlib.md5(rom).hexdigest() + "\n")   # (--check-zx64)
     z80bin = os.path.join(OBJ, "zx64.bin")
     lbl = os.path.join(OBJ, "zx64.lbl")
-    sym = assemble_z80(os.path.join(ROOT, "z80", "zx64.asm"), z80bin, lbl)
+    lst = os.path.join(OBJ, "zx64.lst")
+    sym = assemble_z80(os.path.join(ROOT, "z80", "zx64.asm"), z80bin, lbl, lst=lst)
+    holes_ok(open(lst).read(), sym)
+    hfits_ok(open(lst).read(), sym)
     blob = bytearray(open(z80bin, "rb").read())
 
     # the monitor, zx64mon: two PRGs, for C64 $4000 and $F000 (Z80 $3000
@@ -648,16 +771,16 @@ def build_zx64(rom, games):
         sys.exit(f"the monitor's part 1 ends at ${msym['part1end']:04X}: past $3000-$3FFF")
     if msym["monend"] > 0xEFFA:
         sys.exit(f"the monitor's part 2 ends at ${msym['monend']:04X}: into the vectors at $EFFA")
-    o = sym["monsz"] - 0x2000                     # their sizes into zx64, for the bar
+    o = zx64_at(sym, sym["monsz"])                # their sizes into zx64, for the bar
     blob[o:o + 4] = len(mon).to_bytes(2, "little") + len(mon2).to_bytes(2, "little")
     rom = patch_rom(rom, sym)
     rsum = sum(rom[5:0x2000]) & 0xFFFF            # the patched ROM's sum, for F7's and F8's check
-    o = sym["romsum_v"] - 0x2000
+    o = zx64_at(sym, sym["romsum_v"])
     blob[o:o + 2] = rsum.to_bytes(2, "little")
 
     stamp = build_stamp(blob, mon, mon2)          # this build's, in zx64 and both parts (mon_here)
     mon, mon2 = bytearray(mon), bytearray(mon2)
-    for buf, at in ((blob, sym["mstamp"] - 0x2000 - (sym["zx64hi"] - sym["coreend"])),
+    for buf, at in ((blob, zx64_at(sym, sym["mstamp"])),
                     (mon, msym["mstamp"] - 0x3000), (mon2, msym["mstamp2"] - msym["part2"])):
         buf[at:at + 2] = stamp.to_bytes(2, "little")
     monprg = os.path.join(OBJ, "zx64mon.prg")
@@ -669,27 +792,42 @@ def build_zx64(rom, games):
     run(ACME, "-f", "plain", "--symbollist", os.path.join(OBJ, "jcore.sym"),   # labels
         "-o", jcorebin, os.path.join(ROOT, "c64", "jcore.asm"))                  # for boot.asm
     jcore = open(jcorebin, "rb").read()
-    core, hi, stage = zx64_parts(sym, blob, len(jcore))   # the second area: behind jcore
+    core, hi = zx64_parts(sym, blob)
+    hi = gaps_ff(hi, sym)
 
     bootbin = os.path.join(OBJ, "boot.bin")
     open(os.path.join(OBJ, "romsg.a"), "w").write(romsg_a())
     run(ACME, "-f", "plain", "-I", OBJ, f"-DROMSUM={rsum}", f"-DROMSUMV={sym['romsum_v'] + 0x1000}",
-        f"-DMSGBUF={sym['msgbuf'] + 0x1000}", f"-DHISTAGE={stage}", f"-DHILEN={len(hi)}",
-        f"-DHIDEST={sym['zx64hi'] + 0x1000}", "-o", bootbin, os.path.join(ROOT, "c64", "boot.asm"))
-    boot = open(bootbin, "rb").read()
+        f"-DMSGBUF={sym['msgbuf'] + 0x1000}", "--symbollist", os.path.join(OBJ, "boot.sym"),
+        "-o", bootbin, os.path.join(ROOT, "c64", "boot.asm"))
+    bsym = acme_syms(os.path.join(OBJ, "boot.sym"))    # what the boot file needs of it
+    whole = open(bootbin, "rb").read()            # $0801-$0FFF, then the helpers
+    boot, helpers = whole[:0x1000 - 0x0801], whole[0x1000 - 0x0801:]   # for $D000
 
-    mem = bytearray(0x4000)                       # C64 $0000-$3FFF
+    hpages = (len(helpers) + 255) // 256
+    mem = bytearray(0x4000 + hpages * 256 + len(hi))   # C64 $0000-$4xxx
     mem[0x0801:0x0801 + len(boot)] = boot
     mem[0x1000:0x3000] = rom                      # Z80 $0000
     mem[0x3000:0x3000 + len(core)] = core         # Z80 $2000
-    mem[JSTAGE:JSTAGE + len(jcore)] = jcore       # the keyboard page and the mailbox
-    mem[stage:stage + len(hi)] = hi               # needn't load, but carry jcore and the
-    end = stage + len(hi)                         # second area for start
+    mem[JSTAGE:JSTAGE + len(jcore)] = jcore       # the keyboard page and the mailbox needn't
+    mem[0x4000:0x4000 + len(helpers)] = helpers   # load, but carry jcore; then the helpers
+    mem[0x4000 + hpages * 256:] = hi              # and, from the next page, the second area,
+    end = len(mem)                                # for the boot file to put in place
     prg = bytes([0x01, 0x08]) + bytes(mem[0x0801:end])
     prgpath = os.path.join(OBJ, "zx64.prg")      # ZX64: what the boot file loads
     open(prgpath, "wb").write(prg)
     stubpath = os.path.join(OBJ, "zx81.prg")     # ZX81: the boot file, a stub
-    run(ACME, "-f", "cbm", "-I", os.path.join(ROOT, "c64"), "-o", stubpath, os.path.join(ROOT, "c64", "stub.asm"))
+    usums = []                                    # the length and sum of each file it
+    for i, path in enumerate((prgpath, monprg, monprg2)):   # loads, for the Ultimate's
+        data = open(path, "rb").read()                        # DOS (c64/stub.asm)
+        usums += [f"-DULEN{i}={len(data)}", f"-DUSUM{i}={sum(data) & 0xFFFF}",
+                  f"-DULA{i}={data[0] | data[1] << 8}"]
+    zsyms = [f"-DZGO={bsym['zgo']}", f"-DZJINST={bsym['jinst']}", f"-DZHCALL={bsym['hcall']}",
+             f"-DHCHARS={bsym['H_CHARS']}", f"-DHPAGES={hpages}", f"-DZNMI={bsym['nmi']}",
+             f"-DZDEV={bsym['dev']}", f"-DZUCI={bsym['uci']}", f"-DHILEN={len(hi)}",
+             f"-DHIDEST={sym['zx64hi'] + 0x1000}"]
+    run(ACME, "-f", "cbm", "-I", os.path.join(ROOT, "c64"), *usums, *zsyms, "--symbollist",
+        os.path.join(OBJ, "stub.sym"), "-o", stubpath, os.path.join(ROOT, "c64", "stub.asm"))
     stub = open(stubpath, "rb").read()
 
     progs = build_progs(sym, OBJ, "zx64")
@@ -704,15 +842,15 @@ def build_zx64(rom, games):
         files.append((p, diskname(p)))
     write_d64(d64, files)
     print(f"build/obj/zx81.prg: {len(stub)} bytes, the boot file (it loads zx64, by JiffyDOS where it can)")
-    print(f"build/obj/zx64.prg: {len(prg)} bytes (6510 loader {len(boot)}, ROM 8192, Z80 code {len(core)} "
+    print(f"build/obj/zx64.prg: {len(prg)} bytes (6510 loader {len(boot)} + {len(helpers)} for $D000, ROM 8192, Z80 code {len(core)} "
           f"+ {len(hi)} at ${sym['zx64hi']:04X}, JiffyDOS reader {len(jcore)})")
-    hiroom = min(sym["zx64hiend"] - sym["hiend"], JSTAGE_END - end)
+    hiroom = sum(1 for a in range(sym["hiend"], sym["zx64hiend"]) if a & 0xFF not in pcheck.GAPS)
     print(f"build/obj/zx64mon.prg, zx64mon2.prg: the monitor, {len(mon)} + {len(mon2)} bytes")
-    print(f"zx64's spare: core {0x2E00 - sym['coreend']}, zx64's second area {hiroom} spare "
-          f"({sym['zx64hiend'] - sym['hiend']} to ZX64HIEND ${sym['zx64hiend']:04X}, the boot file carries "
-          f"{JSTAGE_END - end} more to ${JSTAGE_END:04X}), the monitor's part 1 {0x4000 - msym['part1end']}, "
-          f"part 2 {0xEFFA - msym['monend']}, its buffers {sym['zx64hi'] - msym['kprev'] - 8}")
-    print(f"build/zx64.d64: the boot file, {len(progs)} test program(s) and {len(games)} more")
+    print(f"zx64's spare: core {sym['vars64'] - sym['codeend'] + 0x2E00 - sym['coreend']} (below VARS64 "
+          f"{sym['vars64'] - sym['codeend']}), zx64's second area {hiroom} (to ZX64HIEND "
+          f"${sym['zx64hiend']:04X}, less the gaps for OUTs), the monitor's part 1 {0x4000 - msym['part1end']}, "
+          f"part 2 {0xEFFA - msym['monend']}, its buffers {(sym['mbuf'] | 0xFF) + 1 - msym['kprev'] - 8}")
+    print(f"build/zx64.d64: the boot file, {len(progs)} test program(s) and {len(games)} more; {d64_room(d64)}")
 
 
 # Text in set 1 (codes 128-223, ASCII $20-$7F): the ZX81's own glyph where
@@ -766,12 +904,24 @@ def font128(rom):
     return bytes(set0 + set1)
 
 
-def boot_sector(name, start):
-    """A C128 boot sector (the kernal's format):
-    "CBM", no extra sectors (4 zero bytes), the message ("BOOTING name..."),
-    the file the kernal loads, each 0-ended, then JMP start."""
-    sect = b"CBM" + bytes(4) + name + b"\0" + name + b"\0" + bytes([0x4C, start & 0xFF, start >> 8])
-    return sect.ljust(256, b"\0")
+def uboot(prg, vic):
+    """c128/uboot.asm: the disk's boot sector and its extra blocks (the
+    loader: ZX128, ZX128VIC if vic, through an Ultimate's DOS, else the
+    kernal's LOAD), track 1 from sector 0; prg's length, sum and load
+    address to check the file by, the blocks' sum for the sector."""
+    la, ln = prg[0] | prg[1] << 8, len(prg)
+    if la < 0x1300 or la + ln - 2 > 0xD000:
+        sys.exit(f"uboot: the prg at ${la:04X}-${la + ln - 3:04X}: its loader takes $1300-$CFFF only")
+    path = os.path.join(OBJ, "uboot128vic.bin" if vic else "uboot128.bin")
+    bsum = 0
+    for _ in range(2):                            # the second time with the blocks' sum
+        run(ACME, "-f", "plain", f"-DULEN={ln}", f"-DUSUM={sum(prg) & 0xFFFF}", f"-DULA={la}",
+            f"-DVIC={vic}", f"-DBSUM={bsum}", "--symbollist", path[:-4] + ".sym", "-o", path,
+            os.path.join(ROOT, "c128", "uboot.asm"))
+        data = open(path, "rb").read()
+        bsum = sum(data[256:]) & 0xFFFF
+    assert len(data) % 256 == 0 and data[:3] == b"CBM" and data[6] == len(data) // 256 - 1, data[:8]
+    return data
 
 
 def p_collapsed(p):
@@ -902,12 +1052,14 @@ def page_room(bsym):
 
 def buf_room(bsym, prg, name):
     """F7 from the disk loads the whole PRG into bank 0's BUF (boot128: prom
-    + $2100 to BUFEND), so it must fit there: stops if it doesn't. Returns
-    the bytes spare."""
-    spare = bsym["BUFEND"] - bsym["BUF"] - (len(prg) - 2)
+    + $2100 to BUFEND; through an Ultimate's DOS only up to UEND, below
+    the I/O), so it must fit there: stops if it doesn't. Returns the bytes
+    spare."""
+    end = min(bsym["BUFEND"], bsym["UEND"])
+    spare = end - bsym["BUF"] - (len(prg) - 2)
     if spare < 0:
         sys.exit(f"{name}.prg ({len(prg) - 2} bytes) doesn't fit boot128's BUF (${bsym['BUF']:04X}-"
-                 f"${bsym['BUFEND'] - 1:04X}), where F7 loads it from the disk: {-spare} bytes too many")
+                 f"${end - 1:04X}), where F7 loads it from the disk: {-spare} bytes too many")
     return spare
 
 
@@ -1072,14 +1224,15 @@ def build_zx128(rom, games):
     files = [(prgpath, "zx128")]
     for p in progs + games:
         files.append((p, diskname(p)))
-    write_d64(d64, files, boot_sector=boot_sector(b"ZX128", 0x1300), label="zx128,81")
+    write_d64(d64, files, boot_sector=uboot(prg, 0),
+              label="zx128,81")
     SPARE["rom"] = build_rom128(prg, pages=SPARE)
     print(f"build/obj/zx128.prg: {len(prg)} bytes (ROM 8192, Z80 code {len(core)} + {len(hi)} at $C900 "
           f"+ {len(com)} at $F400, font set 1's text 768: the rest made at boot; the monitor {len(mon1)} at $3000 "
           f"+ {len(mon2)} at $E000 + {len(mon3)} at $FF05 + {len(mhi)} at ${sym['moncode']:04X}); spare: core "
           f"{SPARE['core']}, own area {SPARE['own']}, common RAM {SPARE['com']}, the monitor's part 1 {SPARE['mon1']}, "
           f"part 2 {SPARE['mon2']}, part 3 {SPARE['mon3']}, its code in common RAM {SPARE['mhi']}; {page_say(SPARE)}")
-    print(f"build/zx128.d64: boots on a C128; {len(progs)} test program(s) and {len(games)} more")
+    print(f"build/zx128.d64: boots on a C128; {len(progs)} test program(s) and {len(games)} more; {d64_room(d64)}")
     print(rom_say("zx128"))
     return d64
 
@@ -1154,7 +1307,8 @@ def build_zx128vic(rom, games):
     files = [(prgpath, "zx128vic")]
     for p in progs + games:
         files.append((p, diskname(p)))
-    write_d64(d64, files, boot_sector=boot_sector(b"ZX128VIC", 0x1300), label="zx128vic,81")
+    write_d64(d64, files, boot_sector=uboot(prg, 1),
+              label="zx128vic,81")
     # (fast=True: from.asm's FAST, the unpack at 2 MHz, saved ~0.22 s in
     # VICE as a copy; off until the ROM read at 2 MHz is seen to work on the real
     # C128, from the Ultimate's cartridge (with its "Force 2 MHz support" off)
@@ -1166,7 +1320,7 @@ def build_zx128vic(rom, games):
           f"{VSPARE['mon1']}, part 2 {VSPARE['mon2']}, part 3 {VSPARE['mon3']}, its buffers {VSPARE['mbuf']}; "
           f"{page_say(VSPARE)})")
     print(f"build/zx128vic.d64: boots on a C128, the picture on the VIC (40 columns); {len(progs)} test "
-          f"program(s) and {len(games)} more")
+          f"program(s) and {len(games)} more; {d64_room(d64)}")
     print(rom_say("zx128vic"))
     return d64
 

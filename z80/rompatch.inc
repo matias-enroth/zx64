@@ -13,6 +13,9 @@
 ;             ahead queue (may change A): see irq.inc's irq_lastk
 ;   macro     kw_hello: at the first key wait after power on, before the
 ;             version is shown (may change A, F, BC, DE and HL)
+;   equate    FRFLAG: the VIC register $19 as frame reads it
+;   macro     fr_tickz: Z if the tick (DE) is still C's (may change A);
+;             empty where vic_rd keeps the flags
 ;   macro     pic_poll: pic_tick (the picture's work for a frame, see
 ;             irq.inc) from here, where interrupts are on (frame's EI): an
 ;             IRQ may still come in the middle of it
@@ -20,57 +23,91 @@
 ; ---------------------------------------------------------------- frame
 ; Replaces the picture part of the ROM's DISPLAY-1 ($0277): wait for the
 ; next frame, then the ROM loops back to $0229 (FRAMES, keyboard).
+;
+; The Z80 sits here nearly all the time at the K cursor, and the cartridge
+; can lose a byte: whenever the bus comes back to it (a CPU switch, the
+; Ultimate's freeze or DMA), a fetch can read wrong, as a NOP or as $FF
+; (RST $38: irqh, which counts it as stray and returns to the next byte).
+; So the loop is written to survive any one byte lost: no JP nn or CALL
+; in it (their operands jump anywhere when read wrong); the JRs' operands
+; and the bytes that follow each opcode are harmless as code, and the
+; JRs' read as 0 or $FF too (the VIC is read at mirrors $D099 (FRFLAG
+; on zx64), $D091 and $D092: $99 is SBC A,C, $91 SUB C, $92 SUB D; tick
+; by LD A,(DE), as its address is DEC HL). The worst a lost byte does is end the frame early,
+; or poll the flag a round late. (So the layout matters: the JRs'
+; offsets are $F6, OR n, and $DE, SBC A,n.)
+;
+; The round reads nothing off the stack. The Ultimate's stop loses the
+; access of an M-cycle that began on a short T1 (Fable's sled rule, notes
+; kblock), and one of a RET's two stack reads is always on one: the old
+; round's RET NC came back to $FFxx now and then, a lock. So it goes
+; round by JR and leaves by RET cc only, to fr_flag (pushed at fr_arm).
+; The round is 50 T, even: its M-cycles keep their kind of T1 from round
+; to round.
+; Keep it so: tools/simulate.py loses each byte of it in turn.
 frame:  ld a,(monreq)           ; F5 (seen by KEYBOARD): the monitor
         or a
         call nz,mon_call
         ld a,2
         ld (d1active),a
         ei
-        ld hl,tick
-        ld c,(hl)
-        ld b,0
+        ld de,tick              ; DE: tick, HL: fr_flag, both kept
+        ld a,(de)
+        ld c,a                  ; C: the frame's tick
+        ld b,0                  ; B: the flag seen set, believed, in a row
+        ld hl,fr_flag
+fr_arm: push hl                 ; the round's way out (RET cc)
 fr_wait:
-        ld a,(hl)
+        ld a,(de)
         cp c
+        ret nz                  ; the IRQ has been: to fr_flag (NZ)
+        vic_rd FRFLAG           ; the raster flag ($D019), which the VIC
+        rra                     ; latches at line 250 even with its IRQ
+        ret c                   ; masked. Set: to fr_flag (Z)
+        jr fr_wait              ; ($F6, OR n, if the JR is lost: NZ, and
+        ret                     ; it eats this. Read as 0: this pops the
+fr_flag:                        ; fr_flag that no RET cc took)
+        fr_tickz                ; (the C128: Z again, as IN set the flags)
         ret nz                  ; the IRQ has been: next frame
-        vic_rd $19              ; the raster flag, which the VIC latches at
-        rra                     ; line 250 even with its IRQ masked
-        jr nc,fr_clr
-        call notbad             ; (but see notbad)
-        jr c,fr_wait
-        ld a,(irqseen)
-        or a
-        jr z,fr_poll            ; no IRQ so far: do its picture work here
-        inc b                   ; /INT has worked, so the IRQ should take
-        ld a,b                  ; the flag at once. Still set at the next
-        cp 2                    ; read: no IRQs come (irqseen was set by a
-        jr c,fr_wait            ; call, USR 8192, or the wire came loose):
-        xor a                   ; poll from now on
-        ld (irqseen),a
-fr_poll:
-        ld a,$FF
-        vic_wr $19
-        inc (hl)
+        vic_rd $91              ; set: believed? (notbad's rule) $D011 bit 7,
+        rla                     ; the line's bit 8, into the carry
+        vic_rd $92              ; $D012
+        adc a,7                 ; 0-47 and 249-255 wrap below 55; 256-302
+        cp 55                   ; too (303-311 wait for line 0)
+        sbc a,a                 ; $FF: believed
+        inc b
+        and b
+        ld b,a                  ; believed readings in a row, else 0
+        ld a,(irqseen)          ; one is enough with no IRQ so far. /INT
+        cp b                    ; has worked: the IRQ should take the flag
+        jr nc,fr_arm            ; at once; still set at the next read, no
+fr_poll:                        ; IRQs come (irqseen was set by a call, USR
+        ei                      ; 8192, or the wire came loose): poll from
+        xor a                   ; now on. (EI: on already, unless frame's
+        ld (irqseen),a          ; was lost; and what a lost JR NC eats)
+        dec a
+        vic_wr $19              ; acknowledge
+        ld a,(de)               ; count the frame, as the IRQ does
+        inc a
+        ld (de),a
         call ovl_tick
         pic_poll                ; (interrupts on: see pic_poll)
         ret
-fr_clr: ld b,0                  ; clear: the count starts again
-        jr fr_wait
 
 ; The raster flag ($D019 bit 0) can read as set when it isn't, just
 ; after a bad line, when the VIC has had the bus: seen on hardware, the
 ; monitor's frame wait came back every 32 lines. A flag read while the
 ; raster is where there are no bad lines is believed: line 250 (where
 ; it is set) to the end of the frame, and the top border. Carry: not
-; there, don't believe it. Keeps all but A and the flags.
-notbad: vic_rd $11              ; bit 7: the line's bit 8, so 256-311
+; there, don't believe it. Keeps all but A and the flags. (frame has the
+; same test inline; the bytes here are lost-byte safe too: see frame.)
+notbad: vic_rd $91              ; $D011 bit 7: the line's bit 8, so 256-311
         rla
         ccf
         ret nc
-        vic_rd $12
-        cp 250
-        ret nc                  ; 250-255
-        cp 48                   ; 0-47: NC, believed; 48-249: carry
+        vic_rd $92              ; $D012
+        add a,7                 ; 0-47 and 249-255 wrap below 55: carry
+        cp 55
         ccf
         ret
 

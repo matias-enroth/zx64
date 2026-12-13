@@ -43,8 +43,8 @@ CIA2:    equ $CD00
 COLOUR:  equ $C800              ; C64 $D800
 SCHEMES: equ 6                  ; F2's colour schemes (msgs.inc's msg_col0-5)
 VFRAME:  equ 1                  ; (as zx128vic's) the screen's cells round the
-                                ; picture (columns 0-3 and 36-39, row 24): start's
-                                ; solid character (c64/boot.asm), in the border's
+                                ; picture (columns 0-3 and 36-39, row 24): the boot
+                                ; file's solid character (c64/stub.asm), in the border's
                                 ; colour (vicpic.inc's setcol), so only the picture
                                 ; shows the background
 MSGS128: equ 0                  ; zx64's messages as they are
@@ -55,6 +55,11 @@ vic_rd:  macro reg
 
 vic_wr:  macro reg
         ld (VIC+reg),a
+        endm
+
+FRFLAG:  equ $99                ; $D019 at a mirror, for rompatch.inc's
+                                ; frame: $99 as code is SBC A,C, harmless
+fr_tickz: macro                 ; (rompatch.inc's frame: vic_rd keeps Z)
         endm
 
 cia1_rd: macro reg
@@ -134,16 +139,60 @@ kscan_more: macro
 MCOLS:   equ 40
 MSCR:    equ $F400              ; C64 $0400
 MSTACK:  equ $D800              ; from $D7FF down, in the 1K between the
-                                ; ZX81's screen and font (C64 $E400-$E7FF)
-MBUF:    equ $D400              ; at its other end, to $D4FD
-; zx64's second code area (zx64.asm), between the two: from ZX64HI up to
-; ZX64HIEND, the monitor's stack above it. The monitor's deepest stack use,
-; measured in the model (tools/simulate.py: D, M, A, H, =, ?, Z, $, W, L, @,
-; a breakpoint hit, S, G), is 32 bytes, to $D7E0; the area's end is 64
-; bytes below that or $D700, whichever is lower: $D700 (simulate.py checks
-; the 64 bytes, build.py the end)
-ZX64HI:  equ $D500              ; C64 $E500, RAM under the kernal
-ZX64HIEND: equ $D700
+                                ; ZX81's screen and zx64's second area
+                                ; (C64 $E400-$E7FF)
+MBUF:    equ $D400              ; at its other end, to $D4FD. The monitor's
+                                ; deepest stack use, measured in the model
+                                ; (tools/simulate.py: D, M, A, H, =, ?, Z, $,
+                                ; W, L, @, a breakpoint hit, S, G), is 32
+                                ; bytes; simulate.py checks it stays 64
+                                ; bytes above MBUF's end (C64 $E500-$E6FF:
+                                ; free)
+; zx64's second code area (zx64.asm), from ZX64HI up to ZX64HIEND, where
+; the font was before it went under the I/O (c64/boot.asm's chars). A
+; ZX81 program's OUT (n),A writes A to A*256+n, whatever A happens to be:
+; to ports $FD, $FE and $FF on any ZX81, and to an add-on's ($07 and $17
+; the ZXpand, $0F, $CF and $DF an AY board, $FB the printer). So no code
+; or data in this area at $xxnn for those nn in any page (tools/pcheck.py's
+; GAPS; build.py checks, and makes those bytes $FF): ds over a gap where
+; code would run into it. Runs of code: $xx18-$xxCE, $xxD0-$xxDE and
+; $xxE0-$xxFA. $DFFE is the IN mirror's $DF row besides.
+ZX64HI:  equ $D800              ; C64 $E800, RAM under the kernal
+ZX64HIEND: equ $DFFD
+COLDHI:  equ 1                  ; zx64's cold code (F2, F3's teaching, F5's
+                                ; loading, F7, LOAD, SAVE and their messages)
+                                ; in this area, not the core: the shared
+                                ; includes leave it out where they are
+                                ; (zx128's, zx128vic's: 0, in their cores)
+
+; hfit n: the next n bytes clear of the gaps, so a block of n bytes that
+; starts here stays in one run: $FF up to the next run with room for it,
+; or nothing if this one has. Before every block in this area (build.py
+; checks that n covers the block, up to the next hfit, and that the byte
+; before an hfit can't run on into it: a JP, JR, RET or data). hstep: one
+; run on if the block from here reaches the first gap at or after here
+; (GAPS), to the byte after that gap; ten of them reach the next page's
+; first long run from anywhere. (z80asm puts a macro's argument in once
+; a line: a second on the same line comes out wrong.)
+hstep:   macro hs_n
+        if ($&$FF)+hs_n>$07+(($&$FF)>$07)*8+(($&$FF)>$0F)*8+(($&$FF)>$17)*$B8+(($&$FF)>$CF)*$10+(($&$FF)>$DF)*$1C+(($&$FF)>$FB)*2+(($&$FF)>$FD)+(($&$FF)>$FE)
+        ds $08+(($&$FF)>$07)*8+(($&$FF)>$0F)*8+(($&$FF)>$17)*$B8+(($&$FF)>$CF)*$10+(($&$FF)>$DF)*$1C+(($&$FF)>$FB)*2+(($&$FF)>$FD)+(($&$FF)>$FE)-($&$FF),$FF
+        endif
+        endm
+
+hfit:    macro hf_n
+        hstep hf_n
+        hstep hf_n
+        hstep hf_n
+        hstep hf_n
+        hstep hf_n
+        hstep hf_n
+        hstep hf_n
+        hstep hf_n
+        hstep hf_n
+        hstep hf_n
+        endm
+
 MQUIET:  equ 1                  ; (as zx128's) nothing else writes C64 $0400:
                                 ; F7, F8, LOAD, SAVE and the 6510 leave it, so a
                                 ; later F5 finds the screen as it was left. A

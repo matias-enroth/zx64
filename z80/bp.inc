@@ -34,8 +34,10 @@ bh2:    inc hl
         inc hl
         djnz bh1
         ret
-bh_yes: ld a,i                  ; P/V: interrupts were on (a RST keeps them)
-        ld a,0
+bh_yes: ld a,i                  ; P/V: interrupts were on (a RST keeps them;
+        jp pe,bp_ie             ; read again if it says off: an NMOS Z80
+        ld a,i                  ; reads 0 if an interrupt is taken during it)
+bp_ie:  ld a,0
         di
         jp po,bh_iff
         inc a

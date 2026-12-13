@@ -15,7 +15,7 @@
 ; the ZX81's (z80/monvic.inc). What differs is in the platform layer
 ; (hw64.inc, hw128.inc, hwvic128.inc) and scr_on, scr_off. The C128
 ; builds' monitor has a third part (MON128 only), in common RAM at
-; $FF05-$FFED: their own commands (V), see part 3.
+; $FF05-$FFED: V (z80/monv.inc; zx64's is in part 1), see part 3.
 ;
 ; The commands are Supermon's, in hex, for the Z80:
 ;   M s [e]        memory, 8 bytes a line with their ZX81 characters
@@ -37,7 +37,7 @@
 ;   F s e b        fill          T s e d   transfer
 ;   C s e d        compare       H s e b b ... or H s e 'TEXT  hunt
 ;   = n            n in hex, decimal and binary (+n decimal, %n binary)
-;   V              (zx128, zx128vic) the ZX81's system variables, to read
+;   V              the ZX81's system variables, to read
 ;   ?              help
 ; The screen is edited as on a C64: the cursor keys (zx128 and zx128vic:
 ; the C128's top-row ones too, as those, and its keypad as the main keys:
@@ -110,29 +110,27 @@ mstamp: dw 0                    ; zx64's build stamp (build.py): its mon_here
 
 ; ---------------------------------------------------------------- in, out
 ; On the stack: HL DE BC AF and the return address, as zx64 left them.
-entry:  pop hl
-        ld (r_hl),hl
-        pop hl
-        ld (r_de),hl
-        pop hl
-        ld (r_bc),hl
-        pop hl
-        ld (r_af),hl
-        pop hl
-        ld (r_pc),hl
-        ld (r_sp),sp
-        ld (r_ix),ix
-        ld (r_iy),iy
-        exx
-        ld (r_bc2),bc
-        ld (r_de2),de
-        ld (r_hl2),hl
-        exx
+entry:  ld hl,10                ; the rest pushed after them, SP as it is
+        add hl,sp               ; after the five, then all into r_pc on
+        push hl                 ; (r_pc to r_hl2: the stack's order, down)
+        push ix
+        push iy
         ex af,af'
         push af
-        pop hl
-        ld (r_af2),hl
         ex af,af'
+        exx
+        push bc
+        push de
+        push hl
+        exx
+        ld hl,r_hl2+1
+        ld b,12
+en_pop: pop de
+        ld (hl),d
+        dec hl
+        ld (hl),e
+        dec hl
+        djnz en_pop
         ld a,i
         ld (r_i),a
         ld a,(MONIFF)
@@ -147,8 +145,7 @@ entry:  pop hl
         jr nz,en_bp
         ld (stepping),a         ; F5: no step pending any more
         ld (gostep),a
-        jr en_f5
-en_bp:  call bpwhy              ; a breakpoint: which (it may go straight on)
+en_bp:  call nz,bpwhy           ; a breakpoint: which (it may go straight on)
 en_f5:  call scr_on
         call kinit              ; keys down now (F5) are not new ones
         ld a,(mmode)
@@ -165,12 +162,12 @@ en_hello:
                                 ; (leave: every leave moves the cursor down)
         call title              ; the last one used: the cursor's (RETURN's
         call cmd_r              ; down, or leave_f5's, went there)
-en_p:   call prompt
+en_p:
+pmain:  call prompt
         jr main
 title:                          ; (? too)
         endif
-        call lstart
-        call putsi
+        call lputsi
         if MON128               ; (the C128 builds' own name: zx128's and
         db "#ZX128MON ",0       ; zx128vic's monitor, its version theirs:
         else                    ; build.py's VERSION, the same)
@@ -185,7 +182,7 @@ title:                          ; (? too)
         else
         call down
         call cmd_r
-        call prompt
+pmain:  call prompt
         endif
 main:   call getline
         call exec
@@ -215,33 +212,30 @@ leave_q:
         ld (gostep),a
         ld (sbn),a
 lq1:    call arm                ; the breakpoints, as RST $38s
-        ld sp,(r_sp)
-        ld hl,(r_pc)
-        push hl
-        ld hl,(r_af)
-        push hl
-        ld hl,(r_bc)
-        push hl
-        ld hl,(r_de)
-        push hl
-        ld hl,(r_hl)
-        push hl
         ld a,(r_iff)
         ld (MONIFF),a
         ld a,(r_i)
         ld i,a
-        ld hl,(r_af2)
-        push hl
+        ld sp,(r_sp)
+        ld hl,r_pc              ; all pushed, r_pc first: the five for
+        ld b,12                 ; MON_RET at the bottom, the rest popped
+lv_psh: ld e,(hl)               ; back here (r_sp's word to nothing)
+        inc hl
+        ld d,(hl)
+        inc hl
+        push de
+        djnz lv_psh
+        exx
+        pop hl
+        pop de
+        pop bc
+        exx
         ex af,af'
         pop af
         ex af,af'
-        exx
-        ld bc,(r_bc2)
-        ld de,(r_de2)
-        ld hl,(r_hl2)
-        exx
-        ld ix,(r_ix)
-        ld iy,(r_iy)
+        pop iy
+        pop ix
+        pop hl
         jp MON_RET
 
 ; After L "NAME", leaving comes here, to go on as the ROM's LOAD does:
@@ -285,7 +279,7 @@ scr_off:
 ; as read: a read of the I/O can come back wrong on the cartridge. CIA2's
 ; $DD00 also holds the serial bus's lines, so it is read, three times.
 ZX_D011: equ $17                ; 24 rows, yscroll 7, raster IRQ line 250
-ZX_D018: equ $8A                ; screen $E000, characters $E800
+ZX_D018: equ $86                ; screen $E000, characters $D800 (under the I/O)
 
 scr_on: cia2_rd3
         ld (sv_dd00),a
@@ -426,8 +420,7 @@ pscr:   push hl
         ld (ccol),a
         pop af
         ld (hl),a
-        pop hl
-        ret
+        push af
 ps_no:  pop af
         pop hl
         ret
@@ -453,6 +446,7 @@ puts:   ld a,(hl)               ; HL: a string ending in 0; HL after it
         call pch
         jr puts
 
+lputsi: call lstart             ; the same, on the cursor's row cleared
 putsi:  ex (sp),hl              ; the string after the CALL
         call puts
         ex (sp),hl
@@ -461,23 +455,19 @@ putsi:  ex (sp),hl              ; the string after the CALL
 phex4:  ld a,h                  ; HL, keeps it
         call phex2
         ld a,l
-phex2:  push af                 ; A, keeps it
+phex2:  push af                 ; A (changed)
         rrca
         rrca
         rrca
         rrca
         call hexd
         pop af
-        push af
-        call hexd
-        pop af
-        ret
 hexd:   and $0F
         add a,'0'
         cp '9'+1
         jr c,hx1
         add a,7
-hx1:    jp pch
+hx1:    jr pch
 
 ; A = a ZX81 character code, shown as itself: inverse ones in reverse,
 ; graphics and codes that are no character as "."
@@ -510,23 +500,16 @@ zc_ret: pop hl
 
 ; HL: an I/O register, read three times: each bit as two of them have it.
         if MON128 = 0           ; (zx64's cia2_rd3)
-rd3:    push bc
-        push de
-        ld b,(hl)
+rd3:    ld b,(hl)               ; (changes BC, DE)
         ld c,(hl)
-        ld d,(hl)
-        ld a,b
-        and c
-        ld e,a
-        ld a,b
-        and d
-        or e
+        ld a,(hl)
+        ld d,a
+        or c                    ; b & (c | d) | c & d
+        and b
         ld e,a
         ld a,c
         and d
         or e
-        pop de
-        pop bc
         ret
         endif
 
@@ -745,8 +728,7 @@ st_up:  call fwait
         jr nc,st_up
 abort:  ld sp,MSTACK
         call kinit
-        call prompt
-        jp main
+        jp pmain
 
 ; ---------------------------------------------------------------- line
 ; Edit the screen until RETURN, then take the cursor's row into linebuf,
@@ -1108,7 +1090,7 @@ ex_find:
         ld c,(hl)
         inc c
         dec c
-        jp z,err
+        jr z,err
         inc hl
         ld e,(hl)
         inc hl
@@ -1173,19 +1155,16 @@ cmds:   db 'M'
         dw cmd_eq
         db 'Z'
         dw cmd_z
-        if MON128
-        db 'V'                  ; (part 3)
+        db 'V'                  ; (zx64: part 1; the C128 builds: part 3)
         dw cmd_v
-        endif
         db 0
 
 err:    ld sp,MSTACK            ; "#?", and the prompt
         call qline
-        call prompt
-        jp main
+        jp pmain
 
-qline:  call lstart             ; "#?" on a line of its own (RETURN on it:
-        call putsi              ; nothing)
+qline:  call lputsi             ; "#?" on a line of its own (RETURN on it:
+                                ; nothing)
         db "#?",0
         jp down
 
@@ -1205,44 +1184,31 @@ cm_from:
         ld (a1),de
         call getw
         jr nc,cm_end
-cm_12:  ld hl,(a1)
-        ld de,$5F
+cm_12:  ld hl,$5F               ; (DE: a1, getw keeps it when none)
         add hl,de
         ex de,hl
 cm_end: ld (a2),de
 cm_line:
         call stopchk
         ld hl,(a1)
-        call mline
+        push hl
+        call mline              ; HL after the line: where M alone goes on
         call down
-        ld hl,(a1)              ; where M alone goes on
-        ld de,8
-        add hl,de
         ld (mnext),hl
-        ld hl,(a2)              ; done if e - a < 8
-        ld de,(a1)
-        and a
+        ld (a1),hl
+        pop de
+        ld hl,(a2)              ; done if e - a < 8 (so a + 8 can't pass
+        and a                   ; $FFFF)
         sbc hl,de
         ret c
-        ld a,h
-        or a
-        jr nz,cm_next
-        ld a,l
-        cp 8
-        ret c
-cm_next:
-        ld hl,(a1)
         ld de,8
-        add hl,de
-        ld (a1),hl
-        ld (mnext),hl
-        ret c                   ; past $FFFF
+        sbc hl,de
+        ret c
         jr cm_line
 
 ; HL: 8 bytes shown as an M line on the cursor's row, as ":" takes
 ; them back; HL after them.
-mline:  call lstart
-        call putsi
+mline:  call lputsi
         db ".:",0
         call phex4
         push hl
@@ -1299,14 +1265,12 @@ co1:    call skipsp
         call co_text
         ld c,8
         call co_st
-        ld a,(crow)             ; an M line: drawn again from memory, on its
-        push af                 ; row above the cursor, so what was stored
-        dec a                   ; shows (a changed character's inverse too)
-        ld (crow),a
-        ld hl,(a1)
+        ld hl,crow              ; an M line: drawn again from memory, on its
+        dec (hl)                ; row above the cursor, so what was stored
+        ld hl,(a1)              ; shows (a changed character's inverse too)
         call mline
-        pop af
-        ld (crow),a
+        ld hl,crow
+        inc (hl)
         xor a
         ld (ccol),a
         jp quietly
@@ -1516,11 +1480,8 @@ zlen:   ld hl,(a1)              ; the length: REM, n bytes, NEWLINE
         ld (loaded),a
         ld de,$407F             ; "REM 4082-" the last byte
         add hl,de
-        push hl
-        call lstart
-        call putsi
+        call lputsi
         db "#REM 4082-",0
-        pop hl
         call phex4
         jp down
 
@@ -1581,8 +1542,7 @@ zm_dn:  inc hl                  ; back: from the first byte up
 
 ; R: the registers, as lines that ";" and "'" take back.
 cmd_r:  call r_main
-        call lstart
-        call putsi
+        call lputsi
         db "#AF'  BC'  DE'  HL'  I  IF",0
         call down
         call lstart
@@ -1590,17 +1550,16 @@ cmd_r:  call r_main
         call pch
         ld hl,r_af2
         ld b,4
-        call pwords
-        call sp1
-        ld a,(r_i)
+        call pwords             ; HL: r_i, r_iff after them
+        ld b,2
+cr1:    call sp1
+        ld a,(hl)
         call phex2
-        call sp1
-        ld a,(r_iff)
-        call phex2
+        inc hl
+        djnz cr1
         jp down
 
-r_main: call lstart             ; the main registers' two lines
-        call putsi
+r_main: call lputsi             ; the main registers' two lines
         db "#PC   AF   BC   DE   HL   SP   IX   IY",0
         call down
         call lstart
@@ -1625,30 +1584,17 @@ pwords: ld e,(hl)               ; B words from HL, a space between
 
 ; ; pc af bc de hl sp ix iy, as many as are given
 cmd_semi:
-        ld hl,(lptr)
         ld ix,r_pc
         ld b,8
-cs1:    call getw
-        jr c,cs_end
-        ld (ix+0),e
-        ld (ix+1),d
-        inc ix
-        inc ix
-        djnz cs1
-cs_end: jp quietly
+        call regs
+        jr ca_end
 
 ; ' af' bc' de' hl' i iff
 cmd_alt:
-        ld hl,(lptr)
         ld ix,r_af2
         ld b,4
-ca1:    call getw
+        call regs
         jr c,ca_end
-        ld (ix+0),e
-        ld (ix+1),d
-        inc ix
-        inc ix
-        djnz ca1
         call getb
         jr c,ca_end
         ld (r_i),a
@@ -1658,12 +1604,22 @@ ca1:    call getw
         ld (r_iff),a
 ca_end: jp quietly
 
+regs:   ld hl,(lptr)            ; B words from the line into IX on; carry
+rg1:    call getw               ; if the line ran out
+        ret c
+        ld (ix+0),e
+        ld (ix+1),d
+        inc ix
+        inc ix
+        djnz rg1
+        ret
+
 ; G [a]: go on, at a if given.
 cmd_g:  ld hl,(lptr)
         call getw
-        jp c,leave
+        jr c,cg1
         ld (r_pc),de
-        jp leave
+cg1:    jp leave
 
 ; s e: a1, a2, and BC = the bytes from s to e (0: all 64K). e < s: "?"
 args2:  ld hl,(lptr)
@@ -1700,8 +1656,7 @@ cmd_f:  call args2
 
 ; T s e d: as LDIR, or LDDR when d is inside s-e
 cmd_t:  call args2
-        call needw
-        ld (a3),de
+        call needw              ; DE: d, kept
         ld hl,(a1)
         and a
         sbc hl,de               ; s - d
@@ -1710,7 +1665,7 @@ cmd_t:  call args2
         and a
         sbc hl,de               ; e - d
         jr c,ct_fwd             ; d past e
-        ld hl,(a3)
+        ex de,hl
         add hl,bc
         dec hl
         ex de,hl                ; DE: the last byte of the copy
@@ -1718,7 +1673,6 @@ cmd_t:  call args2
         lddr
         ret
 ct_fwd: ld hl,(a1)
-        ld de,(a3)
         ldir
         ret
 
@@ -1812,7 +1766,7 @@ ch_no:  pop hl
         ld a,b
         or c
         jr nz,ch_lp
-        jp hend
+        jr hend
 
 ; HL: an address found, 8 to a line. Keeps BC, DE, HL.
 paddr:  push hl
@@ -1867,27 +1821,25 @@ hp4:    call down
         ret
 
 ; The help, one text for zx64, zx128 and zx128vic: each command, a tab,
-; its words from column 13. V is the C128 builds' only.
-help:   db "M S [E]",9,"MEMORY",0
-        db "D S [E]",9,"DISASSEMBLE",0
-        db "A A TEXT",9,"ASSEMBLE: A 4082 RET",0
+; its words from column 13. The letters A-Z, then the symbols.
+help:   db "A A TEXT",9,"ASSEMBLE: A 4082 RET",0
         db "B [A]",9,"BREAKPOINT ON/OFF",0
-        db "S",9,"STEP (RETURN: AGAIN)",0
-        db "G [A]",9,"GO ON (X: THE SAME)",0
-        db "R",9,"REGISTERS",0
-        if MON128
-        db "V",9,"SYSTEM VARIABLES",0
-        endif
-        db ": A B..",9,"STORE: : 4082 3E 01",0
-        db "F S E B",9,"FILL",0
-        db "T S E D",9,"COPY",0
         db "C S E D",9,"COMPARE",0
+        db "D S [E]",9,"DISASSEMBLE",0
+        db "F S E B",9,"FILL",0
+        db "G [A]",9,"GO ON (X: THE SAME)",0
         db "H S E B..",9,"HUNT: H 0 1FFF 'HELLO",0
-        db "= N",9,"HEX, DEC, BIN: = $FF",0
+        db "L ",$22,"F",$22," [A]",9,"LOAD (FILE TO A)",0
+        db "M S [E]",9,"MEMORY",0
+        db "R",9,"REGISTERS",0
+        db "S",9,"STEP (RETURN: AGAIN)",0
+        db "T S E D",9,"COPY",0
+        db "V",9,"SYSTEM VARIABLES",0
+        db "W ",$22,"F",$22," [S E]",9,"SAVE (S-E TO FILE)",0
         db "Z N",9,"REM OF N BYTES IN LINE 1",0
         db "$",9,"DIRECTORY",0
-        db "L ",$22,"F",$22," [A]",9,"LOAD (FILE TO A)",0
-        db "W ",$22,"F",$22," [S E]",9,"SAVE (S-E TO FILE)",0
+        db ": A B..",9,"STORE: : 4082 3E 01",0
+        db "= N",9,"HEX, DEC, BIN: = $FF",0
         db "@[CMD]",9,"DRIVE STATUS, COMMAND",0
         db 0
 
@@ -1955,16 +1907,17 @@ a2zx:   push hl                 ; A: ASCII -> its ZX81 code; carry if none
         ld hl,zx2asc
         ld bc,64
         cpir
+        scf
         jr nz,az_no
         ld a,63
-        sub c
-        pop bc
-        pop hl
-        ret
+        sub c                   ; (carry clear)
 az_no:  pop bc
         pop hl
-        scf
         ret
+
+        if MON128 = 0           ; (the C128 builds: in part 3)
+        include "monv.inc"
+        endif
 
 ; ---------------------------------------------------------------- data
 kmods:  db $FF,$7F,$FF,$FF,$FF,$FF,$EF,$DB   ; per column: not SHIFT, CTRL, C=
@@ -2052,8 +2005,9 @@ part1end:
 ; ================================================================ part 2
 ; zx64mon2: the same program's second part, a file of its own loaded to
 ; Z80 $E000 (C64 $F000, RAM under the kernal). build.py splits the two.
-; It must end below $EFFA: the 6510's vectors, and zx64's keyboard row
-; for IN A,($FE) with A = $EF at $EFFE.
+; On zx64 it must end below $EFFA: the 6510's vectors in RAM (C64 $FFFA),
+; and the keyboard row for IN A,($FE) with A = $EF at $EFFE. On the C128
+; builds (no 4K offset) only that row: below $EFFE.
         org $E000
 part2:  db "M2"                 ; zx64 looks for it
         if MON128 = 0
@@ -2083,10 +2037,11 @@ cd_line:
         ld hl,(dnext)
         call dis1
         ld (dnext),hl
-        ld de,(daddr)
+        ex de,hl
+        ld hl,(daddr)
         and a
-        sbc hl,de
-        ret c                   ; past $FFFF
+        sbc hl,de               ; (it - the next: no carry past $FFFF)
+        ret nc
         ld a,(dcnt)
         or a
         jr z,cd_e
@@ -2095,7 +2050,6 @@ cd_line:
         ret z
         jr cd_line
 cd_e:   ld hl,(a2)              ; e - the next: carry when past e
-        ld de,(dnext)
         and a
         sbc hl,de
         ret c
@@ -2148,10 +2102,14 @@ db_no:  pop bc
 
 ; HL: an instruction, shown as one line; HL: the next one. ddec only
 ; decodes it (daddr, dptr, dtext), dshow shows it on the cursor's row.
+dis10:  xor a                   ; (not after RST $08)
+        ld (dbnext),a
 dis1:   call ddec
         call dshow
         jp down                 ; (keeps HL)
 
+ddec0:  xor a                   ; (not after RST $08)
+        ld (dbnext),a
 ddec:   ld (daddr),hl
         ld (dptr),hl
         ld hl,dtext
@@ -2166,33 +2124,23 @@ ddec:   ld (daddr),hl
         jr z,d1_op
         xor a                   ; after RST $08: the report's code
         ld (dbnext),a
-        ld a,'D'
-        call tch
-        ld a,'B'
-        call tch
-        ld a,' '
-        call tch
-        call fetch
-        call tn
+        ld hl,f_db              ; (its number noted at kptr: room)
+        call fmt
         jr d1_ret
 d1_op:  call dec1
         ld hl,(daddr)
         ld a,(hl)
         cp $CF                  ; RST $08, one byte: a report follows
         jr nz,d1_ret
-        ld hl,(dptr)
-        ld de,(daddr)
-        and a
+        inc hl                  ; (carry clear: equal)
+        ld de,(dptr)
         sbc hl,de
-        dec l
         jr nz,d1_ret
-        inc a
-        ld (dbnext),a
+        ld (dbnext),a           ; ($CF: not 0)
 d1_ret: ld hl,(dptr)
         ret
 
-dshow:  call lstart
-        call putsi
+dshow:  call lputsi
         db ".,",0
         ld hl,(daddr)
         call phex4
@@ -2202,23 +2150,15 @@ dshow:  call lstart
         and a
         sbc hl,de
         ld b,l
-        ld a,4
-        sub b
-        ld c,a
         ex de,hl
 dl1:    ld a,(hl)
         call phex2
         call sp1
         inc hl
         djnz dl1
-        ld a,c
-        or a
-        jr z,dl3
-        ld b,a
-dl2:    call putsi
-        db "   ",0
-        djnz dl2
-dl3:    ld hl,dtext
+        ld a,19                 ; the text's column (cmd_comma)
+        ld (ccol),a
+        ld hl,dtext
         call puts
         ld hl,(dptr)
         ret
@@ -2279,15 +2219,14 @@ d_main: cp $CB
         ld hl,x3tab
         jr d_z
 d_x0:   ld hl,x0tab
-d_z:    ld a,(dz)
-        add a,a
-        ld e,a
+d_z:    ld a,(dz)               ; HL: a table of bytes, each a format's
+        ld e,a                  ; place from the table
         ld d,0
+        push hl
         add hl,de
         ld e,(hl)
-        inc hl
-        ld d,(hl)
-        ex de,hl
+        pop hl
+        add hl,de
         jp pick
 d_x1:   ld a,(dop)
         cp $76
@@ -2332,9 +2271,9 @@ d_ed2:  cp 2
         add a,c
         ld hl,blinames
         call nth
-        jp fmt
+        jr fmt
 d_bad:  ld hl,s_bad
-        jp fmt
+        jr fmt
 
 fields: ld (dop),a              ; A: the opcode -> its fields; A = x
         ld c,a
@@ -2464,9 +2403,8 @@ t_r:    cp 6                    ; A: a register 0-7
         or a
         jr nz,t_rn
         ld a,c
-        cp 4
-        jr c,t_rn
-        cp 6
+        sub 4                   ; H or L (4, 5)
+        cp 2
         jr nc,t_rn
         call t_ix
         ld a,c
@@ -2593,20 +2531,11 @@ t_rst:  ld a,(dy)
         call krec
         ld a,c
         jr tn
-t_im:   ld a,(dy)
+t_im:   ld a,(dy)               ; IM 0, 0 (ED 4E: 0/1), 1, 2
         and 3
-        ld e,a
-        ld d,0
-        ld hl,imtab
-        add hl,de
-        ld a,(hl)
-        sub '0'
-        ld c,a
-        ld a,K_LIT
-        call krec
-        ld a,c
-        add a,'0'
-        jr tch
+        jr z,t_lit
+        dec a
+        jr t_lit
 
 ; The numbers in an instruction, as the formatter meets them: kind and
 ; where its byte is (or, for K_LIT, its value), for A to fill in.
@@ -2677,9 +2606,8 @@ nt1:    ld a,(hl)
         pop bc
         ret
 
-x0tab:  dw x0z0,x0z1,x0z2,x0z3,x0z4,x0z5,x0z6,x0z7
-x3tab:  dw x3z0,x3z1,x3z2,x3z3,x3z4,x3z5,x3z6,x3z7
-edtab:  dw edz0,edz1,edz2,edz3,edz4,edz5,edz6,edz7
+x0tab:  db x0z0-x0tab,x0z1-x0tab,x0z2-x0tab,x0z3-x0tab   ; each before its formats:
+        db x0z4-x0tab,x0z5-x0tab,x0z6-x0tab,x0z7-x0tab   ; they are within 255
 x0z0:   db 4,"NOP",0,"EX AF,AF'",0,"DJNZ ",T_REL,0,"JR ",T_REL,0,"JR ",T_CCY4,",",T_REL,0
 x0z1:   db 2,"LD ",T_RP,",",T_NN,0,"ADD ",T_HLX,",",T_RP,0
 x0z2:   db 3,"LD (BC),A",0,"LD (DE),A",0,"LD (",T_NN,"),",T_HLX,0,"LD (",T_NN,"),A",0
@@ -2689,6 +2617,8 @@ x0z4:   db 0,"INC ",T_RY,0
 x0z5:   db 0,"DEC ",T_RY,0
 x0z6:   db 0,"LD ",T_RY,",",T_N,0
 x0z7:   db 1,"RLCA",0,"RRCA",0,"RLA",0,"RRA",0,"DAA",0,"CPL",0,"SCF",0,"CCF",0
+x3tab:  db x3z0-x3tab,x3z1-x3tab,x3z2-x3tab,x3z3-x3tab
+        db x3z4-x3tab,x3z5-x3tab,x3z6-x3tab,x3z7-x3tab
 x3z0:   db 0,"RET ",T_CCY,0
 x3z1:   db 5,"POP ",T_RP2,0,"RET",0,"EXX",0,"JP (",T_HLX,")",0,"LD SP,",T_HLX,0
 x3z2:   db 0,"JP ",T_CCY,",",T_NN,0
@@ -2698,6 +2628,8 @@ x3z4:   db 0,"CALL ",T_CCY,",",T_NN,0
 x3z5:   db 2,"PUSH ",T_RP2,0,"CALL ",T_NN,0
 x3z6:   db 0,T_ALU,T_N,0
 x3z7:   db 0,"RST ",T_RST,0
+edtab:  db edz0-edtab,edz1-edtab,edz2-edtab,edz3-edtab
+        db edz4-edtab,edz5-edtab,edz6-edtab,edz7-edtab
 edz0:   db 6,"IN ",T_RY,",(C)",0,"IN (C)",0
 edz1:   db 6,"OUT (C),",T_RY,0,"OUT (C),",T_ZERO,0
 edz2:   db 2,"SBC HL,",T_RP,0,"ADC HL,",T_RP,0
@@ -2710,6 +2642,7 @@ f_ldrr: db "LD ",T_RY,",",T_RZ,0
 f_alur: db T_ALU,T_RZ,0
 f_cb:   db T_ROT," ",T_RZ,0,"BIT ",T_YD,",",T_RZ,0,"RES ",T_YD,",",T_RZ,0,"SET ",T_YD,",",T_RZ,0
 s_halt: db "HALT",0
+f_db:   db "DB ",T_N,0
 s_bad:  db "???",0
 rnames: db "B",0,"C",0,"D",0,"E",0,"H",0,"L",0,"(HL)",0,"A",0
 rpnames:
@@ -2725,7 +2658,6 @@ rotnames:
 blinames:
         db "LDI",0,"CPI",0,"INI",0,"OUTI",0,"LDD",0,"CPD",0,"IND",0,"OUTD",0
         db "LDIR",0,"CPIR",0,"INIR",0,"OTIR",0,"LDDR",0,"CPDR",0,"INDR",0,"OTDR",0
-imtab:  db "0012"
 
 ; ---------------------------------------------------------------- B, S
 ; B a: a breakpoint at a (up to 4), or off again if there is one; B
@@ -2746,50 +2678,29 @@ cmd_b:  ld hl,(lptr)
         ld a,(ubn)
         cp 4
         jp nc,err               ; four already
-        add a,a
-        ld e,a
-        ld d,0
-        push hl
-        ld hl,ubp
-        add hl,de
-        pop de
-        ld (hl),e
-        inc hl
-        ld (hl),d
-        ld hl,ubn
-        inc (hl)
+        ld de,ubn
+        call bpadd
         jr b_list
-b_off:  ld a,(ubn)              ; DE: the one to go; the last one there
-        dec a
-        ld (ubn),a
+b_off:  ld hl,ubn               ; DE: the one to go; the last one there
+        dec (hl)
+        ld a,(hl)
         add a,a
+        inc a
+        add a,l
         ld l,a
-        ld h,0
-        ld bc,ubp
-        add hl,bc
-        ld a,(hl)
-        ld (de),a
-        inc hl
-        inc de
-        ld a,(hl)
-        ld (de),a
-b_list: call lstart
-        call putsi
+        jr nc,bo1
+        inc h
+bo1:    ldi
+        ldi
+b_list: call lputsi
         db "#BREAKPOINTS",0
         ld a,(ubn)
         or a
         jr z,bl_end
         ld b,a
         ld hl,ubp
-bl1:    call sp1
-        ld e,(hl)
-        inc hl
-        ld d,(hl)
-        inc hl
-        ex de,hl
-        call phex4
-        ex de,hl
-        djnz bl1
+        call sp1
+        call pwords
 bl_end: jp down
 
 cmd_s:  call succ
@@ -2853,26 +2764,26 @@ arm:    ld a,(stepping)
         ld (gostep),a
 ar_go:  ld de,BPTAB
         ld c,0
-        ld a,(ubn)
-        ld b,a
-        ld ix,ubp
+        ld hl,ubn
         call ar_list
-        ld a,(sbn)
-        ld b,a
-        ld ix,sbp
+        ld hl,sbn
         call ar_list
         ld a,c
         ld (BPCNT),a
         ret
-ar_list:
-        ld a,b
+ar_list:                        ; HL: a count, then the places
+        ld a,(hl)
         or a
         ret z
-ar1:    ld l,(ix+0)
-        ld h,(ix+1)
-        inc ix
-        inc ix
+        ld b,a
+ar1:    inc hl                  ; (DE: the table's place, armone's)
+        ld a,(hl)
+        inc hl
+        push hl
+        ld h,(hl)
+        ld l,a
         call armone
+        pop hl
         djnz ar1
         ret
 
@@ -2953,18 +2864,15 @@ bw_set: ld (mmode),a
 bpshow: ld a,(mmode)
         cp 2
         jr z,bs_step
-        call lstart
-        call putsi
+        call lputsi
         db "#BREAKPOINT",0
         call down
         call cmd_r
         jr bs_d
 bs_step:
         call r_main
-bs_d:   xor a
-        ld (dbnext),a
-        ld hl,(r_pc)
-        call dis1
+bs_d:   ld hl,(r_pc)
+        call dis10
         ld (dnext),hl
         call prompt
         ld a,(mmode)
@@ -2977,18 +2885,12 @@ bs_d:   xor a
 ; next one, a jump's, a call's or a RST's target, RET's (SP), JP (HL)'s
 ; HL. Carry if it can't be stepped: a place no breakpoint can go, or
 ; only the instruction itself (JR to itself, as in Supermon's and SCM's).
-succ:   xor a
+succ:   ld hl,(r_pc)
+        call ddec0              ; for its length: the next one at dptr
+        xor a
         ld (sbn),a
         ld (sbad),a
-        ld (pfx),a
-        ld (dset),a
-        ld (idxmem),a
-        ld hl,(r_pc)
-        ld (daddr),hl
-        ld (dptr),hl
-        ld de,dtext
-        ld (dout),de
-        call dec1               ; for its length: the next one at dptr
+        ld (dbnext),a           ; (ddec's, at a RST $08)
         ld hl,(r_pc)
         ld a,(hl)
         ld c,a                  ; C: a prefix, or the opcode
@@ -3105,19 +3007,19 @@ sa1:    call bpok
         ld a,1
         ld (sbad),a
         ret
-sa2:    ld a,(sbn)
+sa2:    ld de,sbn
+bpadd:  ex de,hl                ; HL into the table at DE: its count, then
+        ld a,(hl)               ; the places
+        inc (hl)
         add a,a
-        ld e,a
-        ld d,0
-        push hl
-        ld hl,sbp
-        add hl,de
-        pop de
-        ld (hl),e
+        inc a
+        add a,l
+        ld l,a
+        jr nc,ba1
+        inc h
+ba1:    ld (hl),e
         inc hl
         ld (hl),d
-        ld hl,sbn
-        inc (hl)
         ret
 
 ; ---------------------------------------------------------------- A
@@ -3142,8 +3044,7 @@ cmd_a:  ld hl,(lptr)
         call asm1
         jr c,a_err
         call a_show
-a_next: call lstart             ; the next one's prompt
-        call putsi
+a_next: call lputsi             ; the next one's prompt
         db ".A ",0
         ld hl,(dnext)
         ld (aaddr),hl
@@ -3192,10 +3093,8 @@ cm_typed:
 
 a_show: ld hl,crow              ; the line typed (above the cursor) as D's
         dec (hl)
-        xor a
-        ld (dbnext),a
         ld hl,(aaddr)
-        call dis1
+        call dis10
         ld (dnext),hl
         ret
 
@@ -3265,11 +3164,10 @@ tp1:    ld hl,(apat)
 tp_pfx: ld a,c
         cp $CB
         jr z,tp_n
-        cp $DD
-        jr z,tp_n
-        cp $ED
-        jr z,tp_n
-        cp $FD
+        cp $CD                  ; (CALL: as DD, ED and FD but for bit 4, 5)
+        jr z,tp2
+        and $CF
+        cp $CD
         jr z,tp_n
 tp2:    push bc
         call cand
@@ -3291,16 +3189,7 @@ tp_ok:  ld hl,cbuf              ; to the address
 ; cbuf: an encoding, zeros for its numbers. NC if it reads as the text,
 ; with the numbers filled in and alen its length.
 cand:   ld hl,cbuf
-        ld (daddr),hl
-        ld (dptr),hl
-        ld de,dtext
-        ld (dout),de
-        xor a
-        ld (de),a
-        ld (pfx),a
-        ld (dset),a
-        ld (idxmem),a
-        call dec1
+        call ddec0
         ld a,(dtext)            ; quickly: the same first letter?
         ld hl,ninp
         cp (hl)
@@ -3497,21 +3386,9 @@ nmnum:  ld a,(hl)               ; HL: a number: its value at IX (negated
         jr nz,nu1
         inc hl
 nu1:    push de
-        ld de,0
-nu2:    ld a,(hl)
-        call hexval
-        jr c,nu3
-        ex de,hl
-        add hl,hl
-        add hl,hl
-        add hl,hl
-        add hl,hl
-        or l
-        ld l,a
-        ex de,hl
-        inc hl
-        jr nu2
-nu3:    ld a,b
+        ld de,0                 ; ("$" alone: 0; getw leaves DE then)
+        call getw
+        ld a,b
         or a
         jr z,nu4
         xor a
@@ -3564,10 +3441,8 @@ CMD_WRITE: equ 7
 CMD_DCMD:  equ 8
 
 cmd_dir:
-        ld a,1
-        ld (MBOX+2),a
-        ld a,'$'
-        ld (MBOX+3),a
+        ld hl,'$'*256+1         ; the name's length, then "$"
+        ld (MBOX+2),hl
         ld a,CMD_DIR
         call dcall
         jp nz,derr
@@ -3608,18 +3483,21 @@ cmd_l:  ld hl,(lptr)
         ld (MBOX+$26),a
         pop af
         jp nz,derr
-        call lstart
-        call putsi
-        db "#LOADED ",0
-        ld hl,(MBOX+$22)
         ld de,-MOFF
+        ld hl,(MBOX+$24)
         add hl,de
+        push hl
+        ld hl,(MBOX+$22)
+        add hl,de
+        pop de
+lded:   push de                 ; "#LOADED " HL to DE - 1
+        call lputsi
+        db "#LOADED ",0
         call phex4
         ld a,'-'
         call pch
-        ld hl,(MBOX+$24)
+        pop hl
         dec hl
-        add hl,de
         call phex4
         jp down
 
@@ -3636,40 +3514,28 @@ l_prog: ld (msp),sp
         jr z,lp_big
         cp 3
         jp nz,derr
-        call lstart
-        call putsi
+        call lputsi
         db "#? NOT A PROGRAM",0
         jp down
-lp_big: call lstart
-        call putsi
+lp_big: call lputsi
         db "#? TOO BIG",0
         jp down
 lp_ok:  ld a,1
         ld (loaded),a
-        call lstart
-        call putsi
-        db "#LOADED 4009-",0
-        ld hl,($4014)           ; E_LINE
-        dec hl
-        call phex4
-        jp down
+        ld hl,$4009
+        ld de,($4014)           ; E_LINE
+        jr lded
 
 cmd_w:  ld hl,(lptr)
         call getname
         jp c,err
+        ld (lptr),hl            ; (s e: args2's, from here)
         call getw
         jr nc,cw0
         ld a,CMD_SAVE           ; W "NAME": the program, as SAVE
         call dcall
         jr dstat0
-cw0:    ld (a1),de
-        call needw
-        ld (a2),de
-        ld hl,(a2)
-        ld de,(a1)
-        and a
-        sbc hl,de
-        jp c,err                ; e before s
+cw0:    call args2              ; s, e (e before s: "?")
         w_from                  ; not from the I/O chips
 cw1:    ld de,MOFF
         ld hl,(a1)
@@ -3853,8 +3719,7 @@ eq_mul: add hl,de               ; the digit + DE * the base
         cp ' '
         jp nz,err
 eq_out: ex de,hl
-        call lstart
-        call putsi
+        call lputsi
         db "= $",0
         call phex4
         call putsi
@@ -3882,64 +3747,23 @@ pb1:    ld a,'0'
         djnz pb1
         ret
 
-zline10: db $00,$0A,$0E,$00,$F9,$D4  ; Z's 10 RAND USR 16514 (part 1 is full)
+zline10: db $00,$0A,$0E,$00,$F9,$D4  ; Z's 10 RAND USR 16514
         db $1D,$22,$21,$1D,$20,$7E,$8F,$01,$04,$00,$00,$76
 
 monend:
 
         if MON128
 ; ================================================================ part 3
-; The C128 builds' own commands, in common RAM at $FF05-$FFED: free in
-; both builds' maps (z80/zx128.asm, z80/zx128vic.asm), none of the IN
-; A,($FE) copies' $xxFE in it; $FFEE is the Z80's entry (JP zentry).
+; The C128 builds' V (zx64's is in part 1), in common RAM at
+; $FF05-$FFED: free in both builds' maps (z80/zx128.asm,
+; z80/zx128vic.asm), none of the IN A,($FE) copies' $xxFE in it; $FFEE
+; is the Z80's entry (JP zentry).
 ; boot128 puts it there with parts 1 and 2; build.py splits it off at
 ; monend and stops if it passes $FFED.
         org $FF05
 part3:
 
-; ---------------------------------------------------------------- V
-; V: the ZX81's essential system variables, read-only (": 4004 00 80"
-; changes one): its program's layout, then its running state, three a
-; line, read as M reads them; each line a "#" one, to read, not to run.
-; vtab: ASCII as it is shown; a byte $80 + n, the word at $4000 + n in
-; hex; 0 the line's end, another 0 the last.
-cmd_v:  ld hl,vtab
-cv_ln:  call lstart
-cv_c:   ld a,(hl)
-        inc hl
-        or a
-        jr z,cv_e
-        jp m,cv_w
-        if MON128 = 2           ; (zx128vic: the C128's character ROM has no
-        cp '_'                  ; "_", its $1F is a left arrow: its $64, a
-        jr nz,cv_p              ; line along the bottom, instead. zx128's
-        ld a,$64                ; VDC font has "_" at $1F)
-        call pscr
-        jr cv_c
-cv_p:
-        endif
-        call pch
-        jr cv_c
-cv_w:   push hl
-        and $7F
-        ld l,a
-        ld h,$40
-        ld a,(hl)
-        inc hl
-        ld h,(hl)
-        ld l,a
-        call phex4
-        pop hl
-        jr cv_c
-cv_e:   call down
-        ld a,(hl)
-        or a
-        jr nz,cv_ln
-        ret
-vtab:   db "#D_FILE ",$8C,"  DF_CC  ",$8E,"  VARS   ",$90,0     ; $400C $400E $4010
-        db "#E_LINE ",$94,"  STKEND ",$9C,"  RAMTOP ",$84,0     ; $4014 $401C $4004
-        db "#PPC    ",$87,"  FRAMES ",$B4,0                     ; $4007 $4034
-        db 0
+        include "monv.inc"
 part3end:
         endif
 

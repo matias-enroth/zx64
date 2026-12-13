@@ -112,9 +112,16 @@ class Shot(S.Machine):
 ROM = None
 
 
+def vicpeek(m, flat):
+    """What the VIC reads at a C64 address: flat(address), but the RAM under
+    the I/O at $D000-$DFFF (the font, at $D800)."""
+    return lambda a: m.mem.under[a - 0xD000] if 0xD000 <= a < 0xE000 else flat(a)
+
+
 def shot(m, name):
-    """The screen as the Z80 sees it (C64 address - $1000)."""
-    draw(lambda a: m.z.memory[(a - 0x1000) & 0xFFFF], os.path.join(OUT, f"shot-{name}.png"), ROM)
+    """The screen as the Z80 sees it (C64 address - $1000), the font as the VIC does."""
+    flat = lambda a: m.z.memory[(a - 0x1000) & 0xFFFF]   # noqa: E731
+    draw(vicpeek(m, flat), os.path.join(OUT, f"shot-{name}.png"), ROM, io=flat)
 
 
 def machine():
@@ -169,7 +176,8 @@ def sc_bar():
     def at(mm):
         n[0] += 1
         if n[0] % 2 == 0:
-            draw(lambda a: mm.ram[a], os.path.join(tmp, f"f{n[0] // 2:04d}.png"), ROM, scale=3, row=0)
+            draw(vicpeek(mm, lambda a: mm.ram[a]), os.path.join(tmp, f"f{n[0] // 2:04d}.png"), ROM, scale=3,
+                 row=0, io=lambda a: mm.ram[a])
     m.on_6510 = at
     load(m, "MAZOGS", 10)
     out = os.path.join(OUT, "loading-bar.gif")

@@ -42,6 +42,9 @@ DEVICES = {0xFB: "the ZX printer", 0x07: "the ZXpand", 0x17: "the ZXpand",
 
 
 OUTPORTS = (0xFD, 0xFE, 0xFF, 0xFB, 0xCF, 0x0F)   # OUT (n),A worth counting outside the code
+GAPS = sorted(set(PORTS) | {0xDF})               # the ports above and an AY board's $DF: zx64's
+                                                 # second area leaves $xx07, $xx0F ... free in
+                                                 # every page (z80/hw64.inc; build.py checks)
 
 
 def rel(d):
@@ -386,7 +389,7 @@ class Code:
 
 
 # ---------------------------------------------------------------- zx64
-ZX64HI, ZX64HIEND = 0xD500, 0xD700      # zx64's second code area (z80/hw64.inc; make test compares)
+ZX64HI, ZX64HIEND = 0xD800, 0xDFFD      # zx64's second code area (z80/hw64.inc; make test compares)
 
 
 def area(z):
@@ -414,13 +417,11 @@ def area(z):
     if z < 0xD400:
         return 0, "the picture (a stray character until the next copy)"
     if z < ZX64HI:
-        return 0, "the monitor's buffers (unused while it isn't running)"
+        return 0, "the monitor's buffers and stack (unused while it isn't running)"
+    if z < 0xE000 and z & 0xFF in GAPS:
+        return 0, "a gap zx64 leaves in its second code area for OUTs to the known ports"
     if z < ZX64HIEND:
-        return 2, "zx64's second code area (LOAD, SAVE, F7 and F5 run it; nothing puts it back)"
-    if z < 0xD800:
-        return 0, "the monitor's stack (unused while it isn't running)"
-    if z < 0xE000:
-        return 0, "the font (a character may change shape)"
+        return 2, "zx64's second code area (LOAD, SAVE, F2, F3, F5, F7 and its messages; nothing puts it back)"
     if z < 0xF000:
         return 1, "zx64mon's second part (F5 loads it again if its mark is gone)"
     return 2, "the 6510's zero page, stack or loader"

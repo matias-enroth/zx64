@@ -246,6 +246,51 @@ def viccheck(fn):
 
 
 @viccheck
+def vic_uboot():
+    # the boot sector's loader on zx128vic.d64: every way sim128.uboot_case
+    # knows (UBOOT_WAYS), each to K as it wants
+    d64, prg = os.path.join(ROOT, "build", "zx128vic.d64"), open(PRG, "rb").read()
+    res = {how: sim128.uboot_case(d64, prg, "zx128vic.d64", "zx128vic.prg", how, mk=C128VIC)
+           for how in sim128.UBOOT_WAYS}
+    check("vic_uboot", all(ok for ok, _ in res.values()),
+          "; ".join(f"{how}: {d}" for how, (ok, d) in res.items() if not ok) or "all " + str(len(res)) + " ways (sim128.UBOOT_WAYS): K")
+
+
+@viccheck
+def vic_usession():
+    # LOAD through the Ultimate's DOS on zx128vic (sim128.usession_case's
+    # ways but F7's and the monitor's, zx128's own), and its fetches into
+    # bank 0 by the border, PAL and NTSC: $D506's bit 6 cleared for each
+    # (the VIC sees bank 0 meanwhile), each from raster line 250 and done
+    # before line 55, where the picture's first line is (the 8502's cycles
+    # and the fetch's bytes taking time: clock8502); bit 6 set again
+    # after; the picture's bank 1 untouched by them
+    d64 = os.path.join(ROOT, "build", "zx128vic.d64")
+    ways = [w for w in sim128.USESSION_WAYS if w not in ("f7", "monl")]
+    res = {how: sim128.usession_case(d64, "zx128vic.d64", how, mk=C128VIC) for how in ways}
+    border = {}
+    for tv in ("pal", "ntsc"):
+        out = {}
+
+        def clock(m, tv=tv):
+            m.clock8502 = True
+            if tv == "ntsc":
+                sim128.ntsc_vic(m)
+        ok, d = sim128.usession_case(d64, "zx128vic.d64", "long", mk=C128VIC, out=out, before=clock)
+        m, at = out["m"], out["reu"].at[out["at0"]:]
+        bank0 = [x for x in at if not x[0] & 0x40]
+        inb = all((l0 >= 250 or l0 < 55) and (l1 >= 250 or l1 < 55) and (l1 >= l0 or l1 < 55) for _, l0, l1, _ in at)
+        parts = [n for *_, n in at]
+        border[tv] = (ok and len(bank0) == len(at) and inb and m.mmu[6] & 0x40 and max(parts) <= 0xC00
+                      and sum(parts) == len(m.drive.files[b"LONG"]) and len(parts) >= 4,
+                      f"{tv}: {d}; fetches ($D506, lines, bytes) {at}; $D506 now {m.mmu[6]:02X}",
+                      f"{tv} {[(hex(r), l0, l1, n) for r, l0, l1, n in at]}")
+    check("vic_usession", all(ok for ok, _ in res.values()) and all(b[0] for b in border.values()),
+          "; ".join([d for ok, d in res.values() if not ok] + [b[1] for b in border.values() if not b[0]])
+          or f"{len(res)} ways; the fetches ($D506, lines from, to, bytes): " + "; ".join(b[2] for b in border.values()))
+
+
+@viccheck
 def vic_boot_k():
     # boot128's VDC=0 path, then the ROM's start: the VIC on bank 1's
     # $C000 (screen) and $C800 (font), and the K cursor there, row 23,
@@ -481,7 +526,7 @@ def msg_names():
 
 @viccheck
 def vic_msg():
-    # the greeting at the first key wait: " ZX128VIC 1.2" (the
+    # the greeting at the first key wait: " ZX128VIC 1.3" (the
     # C128 builds' version, build.py's VERSION) on the top row; gone after its 2 s, row 0 the picture's again. F1 (the
     # type-ahead off): zx128's text, "TYPE-AHEAD OFF" (TEXT128: no ", AS A
     # ZX81"), F1 at its end, on the top row for 2 s (OVL_FRAMES), then

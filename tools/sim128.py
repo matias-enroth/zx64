@@ -73,6 +73,7 @@ on_irq (called at each IRQ, as it is taken) and traps8502 (8502
 addresses where a Python function runs instead: load_p's LOAD).
 """
 import collections
+import re
 import os
 import sys
 
@@ -266,6 +267,9 @@ class C128:
         self.vdc_nregs = 0                       # every register write, data and these
         self.on_irq = None                       # called with the C128 at each IRQ (a check's log)
         self.traps8502 = {}                      # 8502 address -> called with the C128 there
+        self.clock8502 = False                   # True: the 8502's cycles (and its REU fetches)
+                                                 # take time, as _absent's: the raster moves on
+                                                 # under it (zx128vic's fetches by the border)
         self.vdc = bytearray(64)
         self.vdc[20] = 0x08                      # R20: the attributes at $0800, as the kernal sets them
         self.vdc_sel = 0
@@ -733,7 +737,10 @@ class C128:
             if self.irq8502 and not cpu.p & cpu.INTERRUPT:
                 cpu.irq()
                 self.irqs8502 += 1
+            c0 = cpu.processorCycles
             cpu.step()
+            if self.clock8502:
+                self._absent(2 * (cpu.processorCycles - c0))
             return False
         getattr(self, "k_" + KERNAL128[cpu.pc])()
         lo = self.bank0[0x100 + ((cpu.sp + 1) & 0xFF)]
@@ -882,7 +889,10 @@ class C128:
             if self.next_irq_t != float("inf"):
                 ticks = max(1, min(ticks, int((self.next_irq_t - self.t) / (1 + CPU_SLOW)) + 1))
             if self.latch & self.enable & 1 and not z.iff1:
-                ticks = min(ticks, 40)           # (an IRQ waiting: taken soon after EI)
+                ticks = min(ticks, 40)           # (an IRQ waiting: taken at most a slice's 40 T after EI)
+            elif self.latch & self.enable & 1 and z.int_disabled:
+                ticks = 1                        # (a slice ended on an EI or a DD/FD prefix: the next
+                                                 # instruction, then the IRQ)
         z.ticks_to_stop = ticks
         self._t0, self._ft0, self._in_run, self._io_t = self.t, z.frame_tick, True, 0
         z.run()
@@ -1051,7 +1061,10 @@ class C128:
         to $FF), then let go until it has run down (0) for the next, and
         a scan has seen every key up (zx128's kpup: with the type-ahead on,
         DEBOUNCE is 0 at once, and a key pressed again before a scan saw
-        it up is no new key to the queue)."""
+        it up is no new key to the queue). First the same run-down, keys
+        up: after a program DEBOUNCE can still be $FF, which would read as
+        taken at once (the key held for a slice only)."""
+        self.until(lambda: self.bank1[0x4027] == 0, frames, "the ROM ready for a key")
         self.keys = {C128NAMES.get(n) or C64NAMES.get(n) or C64KEY[ZXKEY[n]] for n in names}
         self.until(lambda: self.bank1[0x4027] == 0xFF, frames, f"{'+'.join(names)} taken")
         self.keys = set()
@@ -1145,6 +1158,32 @@ def model_cpu_switch():
 
 
 @selfcheck
+def model_irq_ei():
+    # (timed) an IRQ pending through DI is taken after the instruction
+    # that follows the EI, as the Z80 takes it, when a slice ends on the
+    # EI too: JP, DI, 6 NOPs and the EI fill the 40 T slice step gives a
+    # waiting IRQ; the next step must not run on for a whole slice
+    m = C128(timed=True)
+    m.poke(0x0400, [0xA9, 0xB0, 0x8D, 0x05, 0xD5,         # lda #$B0, sta $D505: starts the Z80
+                    0x4C, 0x05, 0x04])                   # jmp *
+    m.poke(0xFFEE, [0xC3, 0x00, 0xE1])                   # jp $E100
+    ei = 0xE100 + 1 + 6
+    m.poke(0xE100, [0xF3] + [0x00] * 6 + [0xFB] + [0x00] * 40 + [0x18, 0xFE])   # di, nop x6, ei, nop x40, jr $
+    m.poke(0x0038, [0x18, 0xFE], bank=1)                 # the IRQ: jr $
+    m.start_8502(0x0400)
+    m.vic[0x11], m.vic[0x12] = 0x80, 0xFF                # (no compare line: the IRQ below is the only one)
+    m.next_irq_t = float("inf")
+    m.latch, m.enable = 1, 1                             # an IRQ waiting
+    m.step(SLICE_T)                                      # to the EI
+    at_ei = (m.z.pc, m.z.iff1, m.irqs)
+    m.step(SLICE_T)
+    ret = m.bank1[m.z.sp] | m.bank1[(m.z.sp + 1) & 0xFFFF] << 8
+    check("model_irq_ei", at_ei == (ei + 1, True, 0) and m.irqs == 1 and m.z.pc == 0x0038 and ret == ei + 2,
+          f"the first slice ended at ${at_ei[0]:04X} (the EI's next ${ei + 1:04X}), interrupts on {at_ei[1]}; "
+          f"the IRQ taken {m.irqs}, returning to ${ret:04X} (after the NOP past the EI: ${ei + 2:04X})")
+
+
+@selfcheck
 def model_until_stopped():
     m = C128()
     m.poke(0x0400, [0x4C, 0x00, 0x04])                   # jmp * : the 8502 idle, the Z80 never started
@@ -1231,6 +1270,38 @@ HINT_CYC = 950                  # a hint's row (pic_try's way, nothing found;
 RUN_CYC = 1600                  # a row's compare with a run of 32 copied and
                                 # queued, at most (pic_t: ~1,450)
 WR_CYC = 1150                   # a run of 32 written, with its own work (~1,140)
+# A write made in a window: how long after the rise at the latest
+# (win_lim). LK_WIN steps of 256 cycles by the window's clock (the code
+# counts a step less than it reads, for the clock's grain), and on top:
+WIN_SEEN = 44                   # the clock is read (vdclock.inc's lk_t0) 22 to
+                                # 43 cycles after the rise: lk_w's polls are
+                                # up to 42 T apart, the timer's read 41 T
+                                # after the one that saw it
+PW_OVER = 143                   # pw_run's runs take longer than it counts
+                                # for them: 9 characters a step (28.4 cycles
+                                # each), WR_SETUP's 11 for a run's own work
+                                # (313 cycles), where a character takes 26.5,
+                                # a run's own work 321 (pq_take, pw_one's
+                                # addresses, wr_end's bit 5) and pw_run's
+                                # own, once, 45 (lk_left's read to the first
+                                # run). So a run of n ends 8.5 - 1.97 n
+                                # cycles later than counted, the first 45
+                                # more: one that fills the window's last 2
+                                # steps (7 characters) 39 past LK_WIN's end,
+                                # and a queue of single characters the most,
+                                # 6.6 each: 15 of them in LK_WIN - 1 steps,
+                                # 143 (measured: pw_run alone, such queues).
+                                # (pde_k's run, WR_SETUP as well, takes 252:
+                                # never late.) Of no account to the VDC: it
+                                # takes a byte at once for 1,460 cycles more
+                                # (VDC_FAST)
+
+
+def win_lim(sym):
+    """Cycles after the rise by which every write made in a window has
+    landed: LK_WIN's end, the clock read late (WIN_SEEN), pw_run's count
+    short (PW_OVER)."""
+    return sym["lk_win"] * 256 + WIN_SEEN + PW_OVER
 
 
 def rows_quiet():
@@ -1744,6 +1815,20 @@ class Drive128(Drive):
             self.files[name] = data
         self.used0 = self.used()
         self.absent = False
+        self.changed = 1                         # its DOS's $1C: set when the disk is changed
+        self.mrs = 0                             # (mount), cleared by any access to the disk
+
+    def open(self, name, sa):
+        """Drive's open, and M-R of $1C (its "disk changed" flag, as the
+        U2+'s 1571 shows it: 1 after a mount, 0 after any read of the
+        disk): one byte."""
+        if sa == 15 and name[:3] == b"M-R":
+            self.mrs += 1
+            n = name[5] if len(name) > 5 else 1
+            return {"read": bytes([self.changed if name[3:5] == b"\x1c\x00" else 0]) + bytes(n - 1)}
+        if name != b"#":
+            self.changed = 0
+        return super().open(name, sa)
 
     def used(self):
         return sum((len(f) + 253) // 254 for f in self.files.values())
@@ -1776,16 +1861,481 @@ def dir_lines(drive):
 def d64_boot_sector():
     # build/zx128.d64 (1541 layout: track 18 sector 0 is the BAM, its entry
     # for track 1 at offset 4, the directory follows by the chain from 18/1):
-    # T1S0 is build.py's boot sector, marked used, no file's chain goes
-    # through it, and the file ZX128 is in the directory
-    import build
+    # T1S0 is build.py's boot sector, its extra blocks (the loader) after
+    # it, all marked used, no file's chain goes through them, and the file
+    # ZX128 is in the directory
     d = open(D64, "rb").read()
     bam = d[d64_at(18, 0) + 4:d64_at(18, 0) + 8]
     chains = {name.decode("latin-1").upper(): d64_chain(d, t, s) for name, (t, s) in d64_files(d)}
     free = bin(bam[1] | bam[2] << 8 | bam[3] << 16).count("1")
-    ok = (d[:256] == build.boot_sector(b"ZX128", 0x1300) and not bam[1] & 1 and bam[0] == free
-          and "ZX128" in chains and not any((1, 0) in c for c in chains.values()))
+    sect = open(os.path.join(ROOT, "build", "obj", "uboot128.bin"), "rb").read()   # (build.py's uboot())
+    n = len(sect) // 256                         # the sector and its extra blocks, track 1 from sector 0
+    ok = (d[:len(sect)] == sect and not bam[1] & ((1 << n) - 1) and bam[0] == free
+          and "ZX128" in chains and not any((1, s) in c for c in chains.values() for s in range(n)))
     check("d64_boot_sector", ok, f"BAM track 1 {bam.hex(' ')} files {sorted(chains)}")
+
+
+# ---- the boot sector's loader (c128/uboot.asm): ZX128 through an Ultimate's DOS
+
+class _UciBus:
+    """simulate.UCI's and REU's hooks on a C128: their attach() asks m.mem
+    for subscribe_to_read/write, here the 8502's $DF00-$DF1F; the REU's
+    fetches go to m.ram, here the bank $D506 bit 6 picks (zx128-hw-spike.md,
+    "REU and the Z80")."""
+
+    def __init__(self, m):
+        self.m, self.r, self.w = m, {}, {}
+
+    def subscribe_to_read(self, addrs, f):
+        for a in addrs:
+            self.r[a] = f
+
+    def subscribe_to_write(self, addrs, f):
+        for a in addrs:
+            self.w[a] = f
+
+    def __setitem__(self, a, v):                 # (m.ram: the REU's fetches)
+        m = self.m
+        (m.bank1 if m.mmu[6] & 0x40 else m.bank0)[a] = v
+
+
+def uboot_c128(d64, files=None, reu=None, m=None, rcr=None, damage=None, ucik=None):
+    """A C128 as its kernal leaves it after reading d64's boot sector and
+    its extra blocks (to $0B00, and to where the sector says), $BA = 8,
+    $FF00 = $00, the drive with d64's files, an Ultimate's Command
+    Interface with files (simulate.UCI's paths; None: no Ultimate: $DF1D
+    reads 0) and reu (simulate.REU, or None: off); rcr: $D506 then (the
+    kernal's $04); damage: an address in the extra blocks to flip (a bad
+    block); ucik: the UCI's class (files, reu) if not simulate.UCI. Then the sector's code, from after its two names, up
+    to the Z80's start. Returns (m, uci); m.kloads counts the kernal's
+    LOADs."""
+    m = m or C128()
+    m.drive = Drive128(d64)
+    d = open(d64, "rb").read()
+    sect = d[d64_at(1, 0):d64_at(1, 0) + 256]
+    assert sect[:3] == b"CBM", sect[:8]
+    at, bank, nx = sect[3] | sect[4] << 8, sect[5], sect[6]
+    m.bank0[0x0B00:0x0C00] = sect
+    for i in range(nx):
+        o = d64_at(1, 1 + i)
+        (m.bank1 if bank else m.bank0)[at + 256 * i:at + 256 * (i + 1)] = d[o:o + 256]
+    if damage is not None:
+        m.bank0[damage] ^= 0x01
+    m.bank0[0xBA] = 8
+    if rcr is not None:
+        m.mmu[6] = rcr
+    i = sect.index(0, 7)                         # the message's end, then the file name's
+    entry = 0x0B00 + sect.index(0, i + 1) + 1
+    uci = attach_uci(m, files, reu, ucik) if files is not None else None
+    m.kloads = 0
+    m.kcalls = []                                # (call, $FF00, I): the traps fire on the PC alone,
+    for k in ("setbnk", "setnam", "setlfs", "load", "readst"):   # so note where the ROM was
+
+        def call(k=k, f=getattr(m, "k_" + k)):
+            m.kcalls.append((k, m.cr, bool(m.cpu.p & m.cpu.INTERRUPT)))
+            if k == "load":
+                m.kloads += 1
+            f()
+        setattr(m, "k_" + k, call)
+    m.start_8502(entry)
+    return m, uci
+
+
+def attach_uci(m, files, reu=None, ucik=None):
+    """An Ultimate's Command Interface (simulate.UCI, or ucik's class) with
+    files and reu on m's 8502 bus ($DF00-$DF1F, through _UciBus). Returns
+    the UCI."""
+    uci = (ucik or simulate.UCI)(files, reu)
+    bus = _UciBus(m)
+    m.mem, m.ram = bus, bus
+    uci.attach(m)
+    io_r, io_w = m.io_read, m.io_write
+    m.io_read = lambda port, pc: bus.r[port](port) if port in bus.r else io_r(port, pc)
+    m.io_write = lambda port, v, pc: bus.w[port](port, v) if port in bus.w else io_w(port, v, pc)
+    return uci
+
+
+class _UciSlow(simulate.UCI):
+    """simulate.UCI with an abort that takes reads to handle (bit 2, abort
+    pending, for abort_reads reads of $DF1C; None: never), LOAD_REU
+    refused (noreu), every command busy for ever (stuck), or each part
+    after the first busy for slowparts reads (the U2+ on the C128: a
+    READ_DATA's next part often takes more than 256 polls)."""
+
+    def __init__(self, files, reu, abort_reads=0, noreu=False, stuck=False):
+        super().__init__(files, reu)
+        self.abort_reads, self.noreu, self.stuck, self.pend = abort_reads, noreu, stuck, 0
+        self.slowparts, self.nextpart = 0, False
+
+    def control(self, v):
+        if v & 0x04:
+            self.pend = -1 if self.abort_reads is None else self.abort_reads
+        self.nextpart = bool(v & 0x02) and self.state == 3
+        super().control(v)
+
+    def give(self, part, status=b""):
+        super().give(part, status)
+        if self.slowparts and self.nextpart:
+            self.wait = self.slowparts
+        self.nextpart = False
+
+    def reg(self):
+        if self.pend:
+            self.pend -= self.pend > 0
+            return 0x04
+        if self.stuck and self.log:
+            return 0x10
+        return super().reg()
+
+    def run(self, cmd):
+        if self.noreu and cmd[1:2] == b"\x21":
+            return self.give(b"", b"81,NOT IMPLEMENTED")
+        return super().run(cmd)
+
+
+def uboot_files(prg, d64name, prgname, root="/USB1"):
+    """UCI files: the d64's prg in /root/zx64/d64name, as the Ultimate's
+    DOS shows a d64's files."""
+    return {f"{root}/zx64/{d64name}/{prgname}": prg}
+
+
+UBOOT_WAYS = {                                   # how: (REU, the file, UCI class, the kernal's LOAD wanted)
+    "reu": (True, "ok", None, 0),               # LOAD_REU, one fetch to $1300
+    "bytes": (False, "ok", None, 0),            # no REU: READ_DATA a byte at a time
+    "other": (True, "sum", None, 1),            # another build's: one byte off, the sum
+    "len": (True, "len", None, 1),              # a longer file: refused before the big fetch
+    "addr": (True, "addr", None, 1),            # loading to $0C00 (over the loader): refused likewise
+    "baddr": (False, "addr", None, 1),          # the same a byte at a time: nothing stored below $1300
+    "none": (False, None, None, 1),             # no Ultimate
+    "sd": (True, "ok", None, 0),                # on the SD card, the last place tried
+    "rcr": (True, "ok", None, 0),               # $D506 bit 6 set before: the fetch still to bank 0
+    "damaged": (True, "ok", None, 1),           # a bit wrong in an extra block: the sector's sum
+    "noreu": (True, "ok", dict(noreu=True), 0),  # LOAD_REU refused: the byte reader
+    "abort": (True, "ok", dict(abort_reads=40), 0),   # the abort taking a while: waited for
+    "abortdead": (True, "ok", dict(abort_reads=None), 1),  # never handled: given up, the drive
+    "stuck": (True, "ok", dict(stuck=True), 1),  # busy for ever after a command: given up
+}
+
+
+def uboot_case(d64, prg, d64name, prgname, how, frames=200, mk=C128):
+    """One way the loader can go (UBOOT_WAYS's how), from the kernal's
+    boot to frames frames later; mk makes the C128 (zx128vic's:
+    sim128vic.C128VIC). Wants the K cursor, the kernal's LOAD as many times
+    as the way says and only with its ROM in ($FF00 bits 4-5 clear), the
+    extra blocks as written (nothing stored over the loader), and per way:
+    the REU's fetch of the whole file to $1300 (or only the 2-byte one
+    when refused), every byte read (the byte reader). Returns (ok, detail)."""
+    use_reu, file, kind, want_k = UBOOT_WAYS[how]
+    reu = simulate.REU() if use_reu else None
+    files = None
+    if file:
+        data = bytearray(prg)
+        if file == "sum":
+            data[100] ^= 0xFF
+        elif file == "len":
+            data += bytes(256)
+        elif file == "addr":
+            data[0:2] = b"\x00\x0c"
+        files = uboot_files(bytes(data), d64name, prgname, "/SD" if how == "sd" else "/USB1")
+    ucik = (lambda f, r: _UciSlow(f, r, **kind)) if kind else None
+    m, uci = uboot_c128(d64, files, reu, m=mk(), rcr=0x44 if how == "rcr" else None,
+                        damage=0x0FF0 if how == "damaged" else None, ucik=ucik)
+    sym = os.path.join(ROOT, "build", "obj", "uboot128vic.sym" if "vic" in d64name else "uboot128.sym")
+    want = int(re.search(r"^\s*want\s*=\s*\$([0-9a-fA-F]+)", open(sym).read(), re.M).group(1), 16)
+    code = open(d64, "rb").read()[d64_at(1, 1):d64_at(1, 1) + want - 0x0C00]   # (want on: its variables)
+    intact = how == "damaged" or bytes(m.bank0[0x0C00:want]) == code
+    m.frames(frames)
+    k = m.zx_screen()[23].startswith("k")
+    fetched = reu.fetches if reu else []
+    big = [f for f in fetched if f[2] > 2]
+    rom_in = all(cr & 0x30 == 0 for _, cr, _ in m.kcalls)
+    ok = k and m.kloads == want_k and rom_in and intact
+    if how in ("reu", "sd", "rcr", "abort"):
+        ok = ok and big == [(0x1300, 2, len(prg) - 2)]
+    if how in ("len", "addr", "noreu", "baddr", "none", "damaged", "abortdead", "stuck"):
+        ok = ok and not big
+    if how in ("bytes", "noreu"):
+        ok = ok and uci.read_bytes == len(prg)
+    if how == "damaged":                         # (the loader never ran: no file opened; boot128's
+        ok = ok and not any(c[1:2] == b"\x02" for c in uci.log)   # ufind only looks for the d64)
+    return ok, (f"K {k} kernal LOADs {m.kloads} ROM in {rom_in} blocks intact {intact} fetches {fetched[:3]} "
+                f"read {uci.read_bytes if uci else '-'} $D506 {m.mmu[6]:02X} stray {m.stray_io[:2]}")
+
+
+def uboot_check(how):
+    check("uboot_" + how, *uboot_case(D64, open(PRG, "rb").read(), "zx128.d64", "zx128.prg", how))
+
+
+@zx128check
+def uboot_reu():
+    # zx128.d64 on the stick: LOAD_REU, one fetch to $1300, no kernal LOAD, K
+    uboot_check("reu")
+
+
+@zx128check
+def uboot_bytes():
+    # no REU: READ_DATA a byte at a time, all of it, no kernal LOAD, K
+    uboot_check("bytes")
+
+
+@zx128check
+def uboot_other():
+    # another build's ZX128 on the stick: not taken, the kernal's LOAD, K
+    uboot_check("other")
+
+
+@zx128check
+def uboot_none():
+    # no Ultimate: the kernal's LOAD, as before the loader, K
+    uboot_check("none")
+
+
+@zx128check
+def uboot_damaged():
+    # a bad extra block (a read error, or a SAVE there after a VALIDATE):
+    # the sector's sum catches it, the kernal's LOAD, nothing sent to the DOS
+    uboot_check("damaged")
+
+
+@zx128check
+def uboot_len():
+    # a longer ZX128 on the stick: refused on the REU's count, before the
+    # big fetch; the drive's
+    uboot_check("len")
+
+
+@zx128check
+def uboot_addr():
+    # a ZX128 that loads to $0C00 (over the loader): refused on its load
+    # address before the big fetch, by the REU and a byte at a time
+    uboot_check("addr")
+    uboot_check("baddr")
+
+
+@zx128check
+def uboot_noreu():
+    # the REU on but LOAD_REU refused (older firmware): the byte reader
+    uboot_check("noreu")
+
+
+@zx128check
+def uboot_abort():
+    # the abort taking 40 reads to handle: waited for; never handled, or a
+    # DOS busy for ever after a command: given up, the drive's LOAD
+    uboot_check("abort")
+    uboot_check("abortdead")
+    uboot_check("stuck")
+
+
+@zx128check
+def uboot_sd():
+    # the SD card, the last place: found after the three USB ones
+    uboot_check("sd")
+
+
+@zx128check
+def uboot_rcr():
+    # $D506 bit 6 set when the loader starts: the fetch into bank 0 all
+    # the same (bank 1's would fail the sum: the kernal's LOAD instead)
+    uboot_check("rcr")
+
+
+# ---- in-session loads through the Ultimate's DOS (boot128's uget, ubam)
+
+class REU128(simulate.REU):
+    """simulate.REU on a C128 (its m the C128): each fetch's $D506 and the
+    raster line as it starts and as it ends noted in at; with
+    m.clock8502, a fetch takes a cycle a byte, the 8502 stopped."""
+
+    def __init__(self):
+        super().__init__()
+        self.at = []
+
+    def write(self, a, v):
+        go = a == 0xDF01 and v & 0x80 and v & 3 == 1
+        if go:
+            rcr, l0 = self.m.mmu[6], self.m.line()
+        super().write(a, v)
+        if go:
+            if self.m.clock8502:
+                self.m._absent(2 * self.fetches[-1][2])
+            self.at.append((rcr, l0, self.m.line(), self.fetches[-1][2]))
+
+
+def usession(d64, d64name, reu=True, alike=True, ultimate=True, mk=C128, extra=None, rom=False):
+    """zx128 (zx128vic: d64, d64name, mk) booted by the disk's loader through
+    an Ultimate's DOS (uboot_case's "reu" way; reu False: "bytes"; ultimate
+    False: no Ultimate, the kernal's LOAD); rom: started at boot128's entry
+    as the function ROM's copier leaves it, no loader. The DOS's d64 has
+    the drive's files (as NAME.prg), and the d64 file itself is in the
+    zx64 folder for ubam; alike False: the drive's 18/0 another disk's.
+    extra: name -> bytes, added to both. Booted to K. Returns (m, uci,
+    reu)."""
+    d = open(d64, "rb").read()
+    files, r = None, (REU128() if reu else None)
+    if ultimate:
+        root = f"/USB1/zx64/{d64name}"
+        files = {f"{root}/{n.decode('latin-1')}.prg": v for n, v in Drive128(d64).files.items()}
+        files.update({f"{root}/{n}.prg": v for n, v in (extra or {}).items()})
+        files[root] = d
+    if rom:
+        m = mk()
+        m.drive = Drive128(d64)
+        u = attach_uci(m, files, r, _UciSlow)
+        prg = open(PRG, "rb").read()
+        m.poke(prg[0] | prg[1] << 8, prg[2:])
+        m.start_8502(prg[0] | prg[1] << 8)
+    else:
+        m, u = uboot_c128(d64, files, r, m=mk(), ucik=_UciSlow)
+    m.drive.files.update({n.encode(): v for n, v in (extra or {}).items()})
+    bam = d64_at(18, 0)
+    m.drive.bam = d[bam:bam + 256] if alike else bytes(256)
+    m.frames(200)
+    return m, u, r
+
+
+USESSION_WAYS = ("reu", "rom", "long", "bytes", "differ", "none", "dotp", "big", "f7", "noreu", "busy", "stuck", "monl",
+                 "cache", "swap", "save", "edge", "edge1")
+
+
+def usession_case(d64, d64name, how, mk=C128, sym=None, out=None, before=None):
+    """LOAD "SPEED" (a test program on the disk) in a session booted as
+    usession, one way (USESSION_WAYS): reu, through the DOS into the REU
+    and one fetch to BUF, the drive asked only for its BAM (U1); rom, the
+    same after a start with no loader (the function ROM's); long,
+    LOAD "LONG", SPEED with 9,000 bytes after it (zx128vic's fetch in
+    parts); bytes,
+    without the REU, READ_DATA, its parts after the first slow (> 256
+    polls, as on the U2+); differ, another disk in the drive: the
+    drive's; none, no Ultimate: the drive's; dotp, only "FOO.P" there:
+    LOAD "FOO" finds it through the DOS; big, a file past UEND: report 4,
+    nothing fetched; f7, F7 with the ROM and bank 0's copy written over:
+    ZX128 through the DOS; noreu, LOAD_REU refused now (it went at the
+    boot): the drive's this time, a byte at a time from then on (uci 1);
+    busy, a reply left half read: aborted, then the DOS; stuck, the
+    Ultimate busy for ever: the drive's (uidle gives up); monl, the
+    monitor's L "SPEED" 7000 through the DOS; cache, a second LOAD: the
+    drive asked only for its $1C (M-R), the BAM not read again; swap,
+    another disk mounted between (its $1C set, its BAM not the d64's): the
+    BAM read again, the drive's; save, a SAVE between: the BAM read again,
+    the DOS's; edge, a file that ends right at UEND: loaded; edge1, one
+    byte longer: report 4. Each: the program (the ROM)
+    as the file has it, the DOS idle, its files and the drive's channels
+    closed. Returns (ok, detail); out (a dict): gets m and the REU;
+    before: called with m once booted."""
+    b8 = sym or sym8502()
+    speed = Drive128(d64).files[b"SPEED"]
+    extra = {"FOO.P": speed} if how == "dotp" else {"LONG": speed + bytes(9000)} if how == "long" else {}
+    if how == "big":
+        extra = {"BIG": speed[:13] + bytes(0xD000 - 0x4000)}
+    if how in ("edge", "edge1"):                 # (BIG's bytes after its two: BUF+$0B up to UEND)
+        n = b8["UEND"] - (b8["BUF"] + 0x0B) + 2 + (how == "edge1")
+        extra = {"BIG": speed + bytes(n - len(speed))}
+    m, u, r = usession(d64, d64name, reu=how != "bytes", alike=how != "differ", ultimate=how != "none",
+                       mk=mk, extra=extra, rom=how == "rom")
+    if before:
+        before(m)
+    if out is not None:
+        out.update(m=m, reu=r, at0=len(r.at) if r else 0)
+    if how == "noreu":
+        u.noreu = True
+    if how == "stuck":
+        u.stuck = True
+    if how == "bytes":                           # (as the U2+: parts after the first slow)
+        u.slowparts = 300
+    if how == "busy":
+        u.data, u.state = [0x41, 0x42], 2                # (a reply's data, unread)
+    want_uci = {"bytes": 1, "none": 0, "noreu": 1}.get(how, 3)
+    if how in ("cache", "swap", "save"):         # a LOAD first (the BAM read, alike), then...
+        m.type('J SHIFT+P S P E E D SHIFT+P NEWLINE')
+        m.frames(20)
+        if how == "swap":                        # ...another disk, the same files
+            m.drive.changed, m.drive.bam = 1, bytes(256)
+        if how == "save":
+            m.type('S SHIFT+P X SHIFT+P NEWLINE')
+            m.frames(20)
+    opens, n0, nf = [], len(u.log) if u else 0, len(r.fetches) if r else 0
+    o = m.drive.open
+    m.drive.open = lambda name, sa: (opens.append(name), o(name, sa))[1]
+    status, snap = [], []
+
+    def at_answer(m):
+        status.append(m.cpu.a)
+        snap.append(bytes(m.bank1[0x4009:0xC000]))
+        m.cpu.step()
+    m.traps8502[b8["answer"]] = at_answer
+    if how == "f7":
+        prom = b8["prom"]
+        m.bank0[prom + 0x0100] ^= 0x55
+        m.bank1[0x0100:0x0101] = bytes([m.bank1[0x0100] ^ 0x55])
+        f7_k(m)
+        name, data = "ZX128VIC" if "vic" in d64name else "ZX128", None
+        got = rom_now(m) == rom_want()
+    elif how == "monl":
+        name, data = "SPEED", None
+        fkey(m, "F5")
+        frames_until(m, lambda: "#PC   AF   BC" in m.vdc_text(1, 32, 48), 60, "the monitor's registers")
+        m.frames(20)
+        mon_cmdout(m, 'L "SPEED" 7000', settle=60)
+        got = bytes(m.bank1[0x7000:0x7000 + len(speed) - 2]) == speed[2:]
+    else:
+        name = {"dotp": "FOO", "big": "BIG", "long": "LONG", "edge": "BIG", "edge1": "BIG"}.get(how, "SPEED")
+        m.type("J SHIFT+P " + " ".join(name) + " SHIFT+P NEWLINE")
+        m.frames(20)
+        data = extra.get("FOO.P", speed) if how not in ("big", "edge1") else None
+        if data:
+            e = data[11] | data[12] << 8
+            got = bool(snap) and snap[-1][:e - 0x4009] == data[:e - 0x4009]
+        else:
+            got = zx_report(m) == "4/0" and m.peek16(0x4014) < 0x4400
+    del m.traps8502[b8["answer"]]
+    uci = m.bank0[b8["uci"]]
+    log = [c for c in u.log[n0:]] if u else []
+    t1 = [c for c in log if c[0] == 1]
+    t2 = [c for c in log if c[0] == 2]
+    opened = [c[3:].decode("latin-1").upper() for c in t1 if c[1] == 2]
+    big = [f for f in (r.fetches[nf:] if r else []) if f[2] > 2]
+    by_dos = (name + ".PRG") in opened or (name + ".P.PRG") in opened
+    drive_file = any(n.split(b",")[0] in (name.encode(), name.encode() + b".P") for n in opens)
+    mr = b"M-R\x1c\x00\x01"
+    bam_only = all(n in (b"#", b"U1 3 0 18 0", mr) or how == "dotp" and n == b"FOO" for n in opens)   # (dotp: the
+                                                 # drive asked for FOO after the DOS, then the DOS for FOO.P)
+    idle = (not u or how == "stuck" or (u.state == 0 and u.file[1] is None and u.file[2] is None)) \
+        and not m.channels
+    ok = got and uci == want_uci and idle and status[-1:] == [2 if how in ("big", "edge1") else 0]
+    lbase = b8["BUF"] + {"f7": 0, "monl": 0x7000 & 0xFF}.get(how, 0x0B)
+    if how in ("reu", "rom", "long", "dotp", "f7", "busy", "monl", "cache", "save", "edge"):
+        ok = ok and by_dos and bam_only and 0x04 not in [c[1] for c in t1] and len(t2) == (0 if how == "cache" else 4) \
+            and big and big[0][:2] == (lbase, 2) and all(f[0] == g[0] + g[2] for g, f in zip(big, big[1:]))
+    if how == "bytes":
+        ok = ok and by_dos and bam_only and 0x04 in [c[1] for c in t1] and not r
+    if how in ("big", "edge1"):
+        ok = ok and by_dos and not big and not drive_file
+    if how == "cache":
+        ok = ok and opens == [mr]
+    if how == "swap":
+        ok = ok and opens[:3] == [mr, b"#", b"U1 3 0 18 0"] and drive_file and not by_dos
+    if how == "save":
+        ok = ok and opens[:2] == [b"#", b"U1 3 0 18 0"]
+    if how in ("reu", "rom", "long", "f7", "monl", "edge"):
+        ok = ok and mr not in opens
+    if how in ("differ", "none", "stuck"):
+        ok = ok and drive_file and not by_dos and (how == "differ") == (b"#" in opens)
+    if how == "noreu":
+        ok = ok and drive_file and by_dos and not big
+    if how == "dotp":
+        ok = ok and "FOO.PRG" in opened
+    return ok, (f"{how}: got {got} uci {uci} status {status} DOS opens {opened} target 2 {len(t2)} drive opens "
+                f"{opens} big fetches {[(hex(c), e, n) for c, e, n in big]} idle {idle} report {zx_report(m)}")
+
+
+@zx128check
+def usession_load():
+    # LOAD, and F7's ROM from the disk, in a session that booted through
+    # the Ultimate's DOS: every way USESSION_WAYS knows (usession_case)
+    res = {how: usession_case(D64, "zx128.d64", how) for how in USESSION_WAYS}
+    check("usession_load", all(ok for ok, _ in res.values()),
+          "; ".join(d for ok, d in res.values() if not ok) or f"all {len(res)} ways (USESSION_WAYS)")
 
 
 @zx128check
@@ -2172,12 +2722,13 @@ INVERT = bytes([0x16, 200,
 def pic_budget():
     # every character changing all the time: each VDC write made in the
     # window (pic_unp set) lands in the VDC's blank (status bit 5) and no
-    # later than LK_WIN steps of 256 cycles after the rise (as the
-    # window's clock sees it, ~40 cycles late at most), nothing written
+    # later than LK_WIN steps of 256 cycles after the rise (win_lim: as
+    # the window's clock sees it, WIN_SEEN cycles late at most, and
+    # pw_run's count of its runs PW_OVER short at most), nothing written
     # while the VDC is busy (vdc_lost); then the picture is D_FILE's
     # within bound_16k's frames of the loop stopping
     sym = sym128()
-    unp, lim = sym["pic_unp"], sym["lk_win"] * 256 + 40
+    unp, lim = sym["pic_unp"], win_lim(sym)
     m = zx128()
     load_p(m, p_prog("10 REM {bin:inv}\n20 RAND USR 16514", {"inv": INVERT}))
     m.until(lambda: m.bank1[m.peek16(0x400C) + 1] & 0x80, 100, "the loop running")
@@ -2195,7 +2746,7 @@ def pic_budget():
     global budget_seen
     budget_seen = (len(seen), max(seen), n, bound)
     check("pic_budget", len(seen) > 10000 and not out and not m.vdc_lost,
-          f"{len(seen)} writes in windows, the latest {max(seen):.0f} cycles after the rise (LK_WIN's {lim - 40}, "
+          f"{len(seen)} writes in windows, the latest {max(seen):.0f} cycles after the rise (LK_WIN's {sym['lk_win'] * 256}, "
           f"bit 5 {VDC_BLANK}), {len(out)} past; equal {n} frame(s) after (bound {bound}); lost {m.vdc_lost}")
 
 
@@ -2838,8 +3389,9 @@ BLK_LOOP_EQ = 5                 # and to the picture's with the report's text in
 BLK_LOOP_PLAG = 7               # PRINT and SCROLL: frames it may lag at most (the
                                 # target, 4, missed: pic_blk_loop): 5-7 across
                                 # its variants, by the phase of the IRQ
-                                # against PRINT's MAKE-ROOMs alone (the C128
-                                # measured 0 for PRINT and SCROLL)
+                                # against PRINT's MAKE-ROOMs and the SCROLL
+                                # hook's DI section (the C128 measured 0 for
+                                # PRINT and SCROLL)
 BLK_LOOP_NONE = 4               # and frames a row may match none of the last 30,
                                 # for each block operation
 
@@ -3067,25 +3619,35 @@ def pic_blk_bit5():
 
 def blk_loop(m, report, frames=1500):
     """Until the report: each frame, how far the VDC lags D_FILE: for each
-    row, the frames back to a D_FILE (one a frame) it equals; the most of
-    them (None: none within 30 frames). Returns [lag a frame]."""
-    hist, lags = [df_codes(m)], []                       # (D_FILE as the loop starts)
-    end = m.nframes + frames
-    while zx_report(m) != report:
-        if m.nframes > end:
-            raise AssertionError(f"no report {report} after {frames} frames")
-        m.frames(1)
-        hist.append(df_codes(m))
-        hist = hist[-31:]
-        v = vdc_codes(m)
-        lag = 0
-        for r in range(24):
-            back = next((i for i, h in enumerate(reversed(hist)) if h[r] == v[r]), None)
-            if back is None:
-                lag = None
-                break
-            lag = max(lag, back)
-        lags.append(lag)
+    row, the frames back to a D_FILE it equals: one at each frame's end,
+    and one as each IRQ found it (what the picture looks at: a row being
+    printed needn't be so at either end, and would match nothing, or
+    the same text of the loop's pass before, 20 frames older), that one
+    as old as the end of the frame before; the most of them (None: none
+    within 30 frames). Returns [lag a frame]."""
+    hist, lags, seen = [(0, df_codes(m))], [], []        # (frame, D_FILE): as the loop starts
+    on_irq, m.on_irq = m.on_irq, lambda m: seen.append(df_codes(m))
+    end, k = m.nframes + frames, 0
+    try:
+        while zx_report(m) != report:
+            if m.nframes > end:
+                raise AssertionError(f"no report {report} after {frames} frames")
+            m.frames(1)
+            k += 1
+            hist += [(k - 1, d) for d in seen] + [(k, df_codes(m))]
+            del seen[:]
+            hist = [(f, d) for f, d in hist if f >= k - 30]
+            v = vdc_codes(m)
+            lag = 0
+            for r in range(24):
+                back = next((k - f for f, d in reversed(hist) if d[r] == v[r]), None)
+                if back is None:
+                    lag = None
+                    break
+                lag = max(lag, back)
+            lags.append(lag)
+    finally:
+        m.on_irq = on_irq
     return lags
 
 
@@ -3106,13 +3668,17 @@ def pic_blk_loop():
     # row may match none of the last 30 D_FILEs in some frames (at most
     # BLK_LOOP_NONE a block operation): the picture looks at D_FILE at the
     # IRQ, so a row being printed can show what was there then, between two
-    # frames' ends; and in the SCROLL's own frames, its last row moved shows
-    # that until pic_srow's compare is written; those frames aren't in the
+    # frames' ends (blk_loop's D_FILEs are the IRQs' too: those match); in
+    # the SCROLL's own frames, its last row moved shows that, a row higher,
+    # until pic_srow's compare is written; those frames aren't in the
     # lag. The target, 4, is missed: the IRQ often comes while PRINT's
     # MAKE-ROOM moves the display (one frame in seven here), and the
     # table waits (pic_mvd): that frame compares nothing, and a PRINT
     # loses 2-3 frames so; a line's last characters can then be as old as
     # SCROLL starts, and its 2-3 frames (the hold, the block operation) add.
+    # And a few SCROLLs in 30 have the compare line in the SCROLL hook's
+    # DI section (~1,350 cycles, pic_scr's table move ~1,130 of it): that
+    # IRQ is late and its frame has no window.
     # Equal within BLK_LOOP_EQ frames of the report: the last SCROLL runs
     # in the report's frames (its hold, its block operation, pic_srow's row,
     # then the report's row 23), 3 to 5 frames by where the IRQs fall
@@ -3140,6 +3706,148 @@ def pic_blk_loop():
         f"frame(s) after the report; {f} frames, {s_} block operations"
         for name, (w, a, nn, nl, n, f, s_) in zip(("scroll alone", "print and scroll"), got))
         + f" (bounds: lag {BLK_LOOP_LAG} and {BLK_LOOP_PLAG}, equal {BLK_LOOP_EQ})")
+
+
+BLK_FIRST = ("10 FOR I=1 TO 4\n20 CLS\n30 PAUSE 20\n40 PRINT AT 21,0;\"LINE \";I;\" ABCDEFGHIJKLMNOPQRS\"\n50 SCROLL\n"
+             "60 PAUSE 30\n70 PRINT AT 21,0;\"M\";I\n80 SCROLL\n90 PAUSE 30\n100 NEXT I")
+BLK_SROW = 5                    # frames from a SCROLL's start (blk_ns) to VDC =
+                                # D_FILE with a line just PRINTed at the bottom,
+                                # collapsed: begun in IRQ i, done in i + 1 (no
+                                # units left: no compare), pic_srow's row (it may
+                                # have copied the line as it was a moment before)
+                                # compared in i + 2 and queued, written in i + 3's
+                                # window; + 1 as the frame count ticks anywhere in
+                                # pic_step; + 1 if the IRQ that begins it is late
+                                # with no window (the hook's DI section over the
+                                # compare line: once a SCROLL at most)
+
+
+@zx128check
+def pic_blk_first():
+    # CLS (an expanded display), PRINT AT 21, SCROLL, then a short PRINT
+    # AT 21 (done before the next IRQ) and SCROLL again (collapsed now),
+    # four times, PAUSEs between: for each SCROLL the frames from its
+    # block operation's start to VDC = D_FILE. The VDC copies rows 1-21
+    # up as it has them; row 21 may be the line of a moment before, so
+    # row 20 can be stale once the operation is done (seen among the
+    # collapsed ones at least once, or pic_srow wasn't tested).
+    # pic_srow has that row compared first: within BLK_SROW frames, the
+    # first SCROLL of an expanded display too (it leaves it collapsed:
+    # blk_step sets pic_srow whatever last frame's pic_exp says). An
+    # expanded display's frames keep no pic_srow (pm_exp clears it: a CLS
+    # of a collapsed one left $80, which would cost the first collapsed
+    # frame after the next SCROLL its sweep). No VDC access while an
+    # operation is busy
+    sym = sym128()
+    m = zx128()
+    load_p(m, p_prog(BLK_FIRST))
+    ops, ns = [], blk_used(m)[0]                         # [frame started, frame equal, row 20 unlike]
+    srow_exp, left_before = 0, False
+    f0 = m.nframes
+    while zx_report(m) != "0/100":
+        if m.nframes > f0 + 3000:
+            raise AssertionError("no report 0/100")
+        m.frames(1)
+        n = blk_used(m)[0]
+        if n > ns:
+            ops += [[m.nframes, None, False] for _ in range(n - ns)]
+            ns = n
+        if ops and ops[-1][1] is None:
+            if pic_same(m):
+                ops[-1][1] = m.nframes
+            elif not m.bank1[sym["blk_k"]] and not m.bank1[sym["blk_pend"]] and vdc_codes(m)[20] != df_codes(m)[20]:
+                ops[-1][2] = True                        # (the operation done, row 20 still unlike)
+        left = (m.bank1[sym["pic_exp"]] and not m.bank1[sym["blk_k"]] and not m.bank1[sym["blk_pend"]]
+                and m.bank1[sym["pic_srow"]] and m.peek16(0x4010) - m.peek16(0x400C) == 24 * 33 + 1)
+        srow_exp += left and left_before                 # (expanded, nothing waiting, two frames running:
+        left_before = left                               # pic_srow left; one may end before pic_mode)
+    done = [None if e is None else e - s for s, e, _ in ops]
+    first, second = done[1::3], done[2::3]               # (CLS, SCROLL, SCROLL)
+    stale = sum(st for _, _, st in ops[2::3])
+    ok = (len(done) == 12 and None not in done and max(first) <= BLK_SROW and max(second) <= BLK_SROW
+          and stale > 0 and not srow_exp and not m.vdc_nblkbusy and not m.vdc_lost)
+    check("pic_blk_first", ok, f"the first SCROLL of an expanded display: VDC = D_FILE after {first} frame(s); "
+          f"collapsed: {second} (bound {BLK_SROW} both), row 20 stale in {stale}; expanded frames with a pic_srow "
+          f"{srow_exp}; {len(done)} block operations; accesses while busy {m.vdc_nblkbusy}, lost {m.vdc_lost}")
+
+
+@zx128check
+def pic_scr_cost():
+    # pic_scr (the SCROLLs the hooks noted, done to a collapsed display's
+    # table) costs at most SCR_MAX units, what pm_scr charges, for every
+    # k (1-24) and u (0-24): called alone on the booted machine,
+    # interrupts off, the state put back after each
+    sym = sym128()
+    m = zx128()
+    z = m.z
+    m.frames(5)
+    while z.int_disabled:
+        m.step(1)
+    page, res = sym["pic_row"], {}
+    for u in range(25):
+        for k in range(1, 25):
+            save = bytes(z.memory[page:page + 256]), z.pc, z.sp, z.af, z.bc, z.de, z.hl, z.iff1, z.iff2
+            z.memory[sym["pic_sk"]], z.memory[sym["pic_su"]] = k, u
+            sp = (z.sp - 2) & 0xFFFF
+            old = bytes(z.memory[sp:sp + 2])
+            z.memory[sp], z.memory[sp + 1] = 0x02, 0x00     # (returns to $0002)
+            z.sp, z.pc, z.iff1, z.iff2 = sp, sym["pic_scr"], False, False
+            t, latch, m.latch = 0, m.latch, 0
+            while z.pc != 0x0002 and t < 20000:
+                f = z.frame_tick
+                z.ticks_to_stop = 1
+                z.run()
+                t += (z.frame_tick - f) % 100000
+            m.latch = latch
+            res[(k, u)] = t
+            z.memory[sp:sp + 2] = old
+            z.memory[page:page + 256] = save[0]
+            z.pc, z.sp, z.af, z.bc, z.de, z.hl, z.iff1, z.iff2 = save[1:]
+    worst = max(res, key=res.get)
+    have = sym["scr_max"] * T_UNIT
+    check("pic_scr_cost", res[worst] <= have,
+          f"at most {res[worst]} T (k {worst[0]}, u {worst[1]}; {res[worst] / T_UNIT:.1f} units) against SCR_MAX's "
+          f"{have} T; a SCROLL (1, 22) {res[(1, 22)]}, a CLS (24, 24) {res[(24, 24)]}")
+
+
+@zx128check
+def pic_stamp_wrap():
+    # (1K, collapsed, at K) the frame where pic_stamp goes round: rows 5-9
+    # last done 256 frames before (mark 0, the stamp 255), the rest since
+    # (mark 200), every row but the editor's unlike the shadow, the sweep
+    # at row 5. pic_wrap clears the marks and makes the stamp 1 (after
+    # that frame: the stamp 1, no mark past it), so the sweep does rows
+    # 5-9 first, not stepping over them as done to row 10 on (they would
+    # wait a round)
+    sym = sym128()
+    m = zx128()
+    to_1k(m)
+    m.frames(10)
+    z = m.z
+    while z.pc != sym["pic_step"]:
+        m.step(1)
+    for r in range(24):
+        z.memory[sym["pic_mark"] + r] = 0 if 5 <= r <= 9 else 200
+    z.memory[sym["pic_stamp"]] = 255
+    z.memory[sym["pic_row"]], z.memory[sym["pic_scol"]] = 5, 0
+    shadow_unlike(m, (22, 23))
+    m.step(1)
+    while z.pc != sym["pic_step"]:
+        m.step(1)
+    after = z.memory[sym["pic_stamp"]], max(z.memory[sym["pic_mark"]:sym["pic_mark"] + 24])
+    done, f0 = {}, m.nframes
+    while len(done) < 22 and m.nframes < f0 + 200:
+        m.frames(1)
+        s, d = shadow_codes(m), df_codes(m)
+        for r in range(22):
+            if r not in done and s[r] == d[r]:
+                done[r] = m.nframes - f0
+    first = [done.get(r) for r in range(5, 10)]
+    rest = [done.get(r) for r in range(10, 22)]
+    ok = None not in first and None not in rest and max(first) <= min(rest)
+    check("pic_stamp_wrap", ok and after[0] == 1 and after[1] <= 1,
+          f"rows 5-9 in the shadow after {first} frame(s), rows 10-21 after {rest}; after the wrap's frame "
+          f"the stamp {after[0]}, the highest mark {after[1]}")
 
 
 BLK_1K = ("10 FOR I=1 TO 12\n20 PRINT \"LINE \";I;\" ABCDEFGHIJKLMNOP\"\n30 NEXT I\n40 PAUSE 60\n50 SCROLL\n"
@@ -3254,7 +3962,7 @@ def pic_window():
     # the panel's writes among them (F2 twice and F1 twice: its jobs), and
     # the panel right at the end
     sym = sym128()
-    unp, lim = sym["pic_unp"], sym["lk_win"] * 256 + 40
+    unp, lim = sym["pic_unp"], win_lim(sym)
     out, n, irqs, blk, npn = [], [0], [], [], [0]
     m = zx128()
 
@@ -3616,6 +4324,8 @@ def panel_f2():
     m.frames(20)
     fkey(m, "F7", frames=3)
     m.until(lambda: m.peek16(0x4004) != 0x8000, 300, "the ZX81 starting again")
+    m.until(lambda: m.peek16(0x4004) == 0x8000, 300, "RAMTOP $8000 again")   # (the RAM check over: in
+    # it D_FILE and VARS can still be the old screen's, its K)
     m.until(lambda: m.zx_screen()[23].startswith("k") and m.bank1[0x4027] == 0, 600, "the K cursor after F7")
     f7 = (m.bank1[sym["scheme"]], m.vdc[26])
     fkey(m, "LSHIFT", "F7", frames=3)                    # F8: 32K, the ZX81 started again
@@ -3980,7 +4690,7 @@ def load_bar():
         m.cpu.step()
     back = []
     m.traps8502[b8["answer"]] = at_answer
-    out, lim = [], sym["lk_win"] * 256 + 40
+    out, lim = [], win_lim(sym)
 
     def on_vdc(m, kind, c, pos, ok):
         if kind[0] == "w" and m.bank1[sym["pic_unp"]] and (pos >= lim or pos >= VDC_BLANK):
@@ -4423,7 +5133,7 @@ def mon_back_seen(m, sym, st, key, leave="X", fast=False):
     monitor's leaving (the IRQ's call of pic_irq put back) to a window
     (fast: a FAST program, no IRQs: none); VDC = D_FILE; the panel; writes
     in a window outside the blank."""
-    out, lim = [], sym["lk_win"] * 256 + 40
+    out, lim = [], win_lim(sym)
 
     def on_vdc(m, kind, c, pos, ok):
         if kind[0] == "w" and m.bank1[sym["pic_unp"]] and (pos >= lim or pos >= VDC_BLANK):
@@ -5291,7 +6001,7 @@ def mon_help_title():
     import build
     st = quiet_st()
     want = f"#ZX128MON {build.VERSION}   ? HELP   X OR F5: BACK"
-    check("mon_help_title", st["help"][0] == want and st["help"][1] == simulate.mon_help(True)[0], f"{st['help']}")
+    check("mon_help_title", st["help"][0] == want and st["help"][1] == simulate.mon_help()[0], f"{st['help']}")
 
 
 # ---------------------------------------------------------------- V
@@ -5420,13 +6130,13 @@ def v_checks(prefix, st, title, under=0x1F):
     body = h[t + 1:] if t is not None else []
     while body and not body[-1]:
         body.pop()
-    r = next((i for i, x in enumerate(body) if x.startswith("R ")), None)
-    shared = simulate.mon_help(True)             # the text zx64 shows too, V's line its own
+    r = next((i for i, x in enumerate(body) if x.startswith("T ")), None)
+    shared = simulate.mon_help()                 # the text zx64 shows too
     ok = (t == 1 and h[0].lstrip(".") == "?" and r is not None and body[r + 1:r + 2] == [V_HELP]
           and body == shared + ["."])
     wrong = next(((i, a, b) for i, (a, b) in enumerate(zip(body, shared)) if a != b), None)
-    out.append((prefix + "_help", ok, f"title at row {t}, {len(body)} rows after it: R then "
-                f"{body[r + 1:r + 2] if r is not None else '(no R)'}, last {body[-2:]}; the shared help's "
+    out.append((prefix + "_help", ok, f"title at row {t}, {len(body)} rows after it: T then "
+                f"{body[r + 1:r + 2] if r is not None else '(no T)'}, last {body[-2:]}; the shared help's "
                 f"{len(shared)} lines, first wrong {wrong}"))
     f, z = st["f7"], st["reset"]
     out.append((prefix + "_reset", f["rows"] == want(f["want"]) and f["part3"] and z["rows"] == want(z["want"])
@@ -6133,9 +6843,83 @@ def pic_left_down():
           f"{len(LEFT_SEEN)} checks, {LEFT_STORES[0]} stores watched; up in {ups[:3]}")
 
 
+# Checks that share one session (a cache, filled by the first of them to
+# run): tools/testpar.py gives each list to one process, so the session is
+# made once. Only speed: a check run apart makes the session itself.
+SHARED = [
+    ["mon_f5_layout", "mon_disk_error", "mon_store_shows", "mon_step_redraws", "mon_bp_go", "mon_fast_f5",
+     "mon_back", "mon_arrows", "mon_keypad_keys", "mon_dir", "mon_w_l", "mon_l_refuse", "mon_w_save", "mon_at",
+     "mon_disk_screen", "mon_l_prog"],                                 # mon_session
+    ["mon_quiet_f5", "mon_help_title", "mon_switch_seen"],               # quiet_st
+    ["mon_v_lines", "mon_v_store", "mon_v_return", "mon_v_help", "mon_v_reset"],   # v_session
+    ["rom_packed", "rom_boots", "rom_bytes", "rom_header"],              # rom_boot, big_rom
+    ["rom_unpack_edges", "rom_zx0"],                                     # edge_images
+    ["pic_1k_run", "pic_1k_edit_after_run"],                             # onek_run
+]
+LAST = ["pic_mvd_slots", "pic_left_down"]   # over what the other checks saw
+
+
+def units():
+    """The checks as tools/testpar.py runs them: SHARED's lists, the rest
+    one a unit, in CHECKS' order; LAST's not among them."""
+    names = [fn.__name__ for fn in CHECKS]
+    unknown = [n for g in SHARED for n in g if n not in names]
+    if unknown:
+        sys.exit(f"sim128.py: SHARED names no such check: {unknown}")
+    grouped = {n: g for g in SHARED for n in g}
+    out, done = [], set()
+    for n in names:
+        if n in LAST or n in done:
+            continue
+        g = grouped.get(n, [n])
+        out.append(g)
+        done.update(g)
+    return out
+
+
 def main():
-    for fn in CHECKS:
-        fn()
+    """No arguments: every check, in order. --units: the units for
+    tools/testpar.py, a line each. --checks NAME... [--state FILE]: those
+    checks only, and what LAST's checks count (LEFT_SEEN, LEFT_STORES,
+    MVD_SLOTS) to FILE, as JSON. --summaries FILE...: LAST's checks, over
+    the files' counts."""
+    import json
+    args = sys.argv[1:]
+    if args == ["--units"]:
+        for u in units():
+            print(" ".join(u))
+        return
+    if args[:1] == ["--checks"]:
+        state = None
+        if "--state" in args:
+            i = args.index("--state")
+            state, args = args[i + 1], args[:i] + args[i + 2:]
+        want = set(args[1:])
+        known = {fn.__name__ for fn in CHECKS}
+        if want - known:
+            sys.exit(f"sim128.py: no such check: {sorted(want - known)}")
+        for fn in CHECKS:
+            if fn.__name__ in want:
+                fn()
+        if state:
+            with open(state, "w") as f:
+                json.dump({"seen": LEFT_SEEN, "stores": LEFT_STORES[0], "mvd": list(MVD_SLOTS.items())}, f)
+    elif args[:1] == ["--summaries"]:
+        for path in args[1:]:
+            with open(path) as f:
+                d = json.load(f)
+            LEFT_SEEN.extend((n, u) for n, u in d["seen"])
+            LEFT_STORES[0] += d["stores"]
+            for k, n in d["mvd"]:
+                MVD_SLOTS[k] += n
+        for fn in CHECKS:
+            if fn.__name__ in LAST:
+                fn()
+    elif args:
+        sys.exit("usage: sim128.py [--units | --checks NAME... [--state FILE] | --summaries FILE...]")
+    else:
+        for fn in CHECKS:
+            fn()
     print(f"\n{simulate.summary()}")
     sys.exit(1 if simulate.failures else 0)
 

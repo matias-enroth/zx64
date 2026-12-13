@@ -71,22 +71,21 @@ MKEY.update({s: [MPOS["LSHIFT"], MPOS[k]] for k, s in SHIFTED.items() if s != " 
 MSCR = 0xF400                # the monitor's screen, as the Z80 sees it (C64 $0400)
 
 # The monitor's help (?), one text for zx64, zx128 and zx128vic: each
-# command, then its words from column 13 (mon.asm's tab byte). V's line is
-# the C128 builds' only.
+# command, then its words from column 13 (mon.asm's tab byte). The letters
+# A-Z, then the symbols.
 # sim128.py and sim128vic.py read it from here.
-MON_HELP = (("M S [E]", "MEMORY"), ("D S [E]", "DISASSEMBLE"), ("A A TEXT", "ASSEMBLE: A 4082 RET"),
-            ("B [A]", "BREAKPOINT ON/OFF"), ("S", "STEP (RETURN: AGAIN)"), ("G [A]", "GO ON (X: THE SAME)"),
-            ("R", "REGISTERS"), ("V", "SYSTEM VARIABLES"), (": A B..", "STORE: : 4082 3E 01"),
-            ("F S E B", "FILL"), ("T S E D", "COPY"), ("C S E D", "COMPARE"), ("H S E B..", "HUNT: H 0 1FFF 'HELLO"),
-            ("= N", "HEX, DEC, BIN: = $FF"), ("Z N", "REM OF N BYTES IN LINE 1"), ("$", "DIRECTORY"),
-            ('L "F" [A]', "LOAD (FILE TO A)"), ('W "F" [S E]', "SAVE (S-E TO FILE)"),
-            ("@[CMD]", "DRIVE STATUS, COMMAND"))
+MON_HELP = (("A A TEXT", "ASSEMBLE: A 4082 RET"), ("B [A]", "BREAKPOINT ON/OFF"), ("C S E D", "COMPARE"),
+            ("D S [E]", "DISASSEMBLE"), ("F S E B", "FILL"), ("G [A]", "GO ON (X: THE SAME)"),
+            ("H S E B..", "HUNT: H 0 1FFF 'HELLO"), ('L "F" [A]', "LOAD (FILE TO A)"), ("M S [E]", "MEMORY"),
+            ("R", "REGISTERS"), ("S", "STEP (RETURN: AGAIN)"), ("T S E D", "COPY"), ("V", "SYSTEM VARIABLES"),
+            ('W "F" [S E]', "SAVE (S-E TO FILE)"), ("Z N", "REM OF N BYTES IN LINE 1"), ("$", "DIRECTORY"),
+            (": A B..", "STORE: : 4082 3E 01"), ("= N", "HEX, DEC, BIN: = $FF"), ("@[CMD]", "DRIVE STATUS, COMMAND"))
 
 
-def mon_help(c128):
-    """The help's rows as the screen shows them (the tab expanded): with V's
-    line for the C128 builds (c128), without for zx64."""
-    return [f"{c:<13}{d}" for c, d in MON_HELP if c128 or c != "V"]
+def mon_help():
+    """The help's rows as the screen shows them (the tab expanded), the same
+    on all three builds."""
+    return [f"{c:<13}{d}" for c, d in MON_HELP]
 
 KERNAL = {0xFFBD: "setnam", 0xFFBA: "setlfs", 0xFFC0: "open", 0xFFC3: "close",
           0xFFC6: "chkin", 0xFFC9: "chkout", 0xFFCC: "clrchn", 0xFFCF: "chrin",
@@ -134,9 +133,18 @@ class Drive:
         self.status = b"73,CBM DOS V2.6 1541,00,00\r"
         self.protected = False
         self.opens = 0
+        self.bam = bytes((i * 7 + 3) & 0xFF for i in range(256))   # what U1 of 18/0 gives
+        self.buf = bytearray()                   # a "#" buffer's bytes, once U1 filled it
 
     def open(self, name, sa):
         self.opens += 1
+        if name == b"#":                         # a buffer: U1 fills it
+            self.buf = bytearray()
+            return {"read": self.buf}
+        if sa == 15 and name.startswith(b"U1 "):    # block read: 18/0, the BAM
+            self.buf[:] = self.bam
+            self.status = b"00, OK,00,00\r"
+            return {"read": b""}
         if sa == 15:
             if name.startswith(b"S:"):           # scratch
                 n = sum(1 for f in name[2:].split(b",") if self.files.pop(f, None) is not None)
@@ -297,14 +305,208 @@ class IEC:
         self.dclk = self.ddata = False
 
 
+class REU:
+    """An Ultimate's REU at $DF00-$DF0A, as much as zx64 uses: the registers
+    kept as written, and a fetch (REU to C64 RAM) when $DF01 gets bit 7
+    with type 1; after it, as a REU without autoload: each address on by
+    the length unless $DF0A fixes it (bit 7 the C64's, bit 6 the REU's),
+    the length 1. fetches: (C64 address, REU address, length) each."""
+
+    def __init__(self, size=1 << 21):
+        self.mem = bytearray(size)
+        self.regs = bytearray(11)
+        self.fetches = []
+
+    def attach(self, m):
+        self.m = m
+        m.mem.subscribe_to_write(range(0xDF00, 0xDF0B), self.write)
+        m.mem.subscribe_to_read(range(0xDF00, 0xDF0B), lambda a: self.regs[a - 0xDF00])
+
+    def write(self, a, v):
+        self.regs[a - 0xDF00] = v
+        if a == 0xDF01 and v & 0x80 and v & 3 == 1:
+            r = self.regs
+            c, e = r[2] | r[3] << 8, r[4] | r[5] << 8 | r[6] << 16
+            n = r[7] | r[8] << 8 or 0x10000
+            fc, fe = r[10] & 0x80, r[10] & 0x40
+            for i in range(n):
+                self.m.ram[(c + (0 if fc else i)) & 0xFFFF] = self.mem[(e + (0 if fe else i)) % len(self.mem)]
+            self.fetches.append((c, e, n))
+            if not fc:
+                c = (c + n) & 0xFFFF
+                r[2], r[3] = c & 0xFF, c >> 8
+            if not fe:
+                e = (e + n) & 0xFFFFFF
+                r[4], r[5], r[6] = e & 0xFF, e >> 8 & 0xFF, e >> 16
+            r[7], r[8] = 1, 0
+
+
+class UCI:
+    """An Ultimate's Command Interface at $DF1C-$DF1F, with just enough of its
+    DOS (targets 1 and 2, each its own directory and file): CHANGE_DIR,
+    OPEN_FILE, FILE_SEEK, READ_DATA (in parts of 512 bytes), LOAD_REU (into
+    reu's memory, an REU, if given: else $DF00-$DF0A read $FF, as with the
+    Ultimate's REU off), CLOSE_FILE. files: full path (as the Ultimate
+    shows it, a d64's files as NAME.PRG inside it) -> bytes; names compare
+    without case, as the Ultimate's do. log: the commands, as sent.
+    A reply (to a command, or the next part after an accept) comes after
+    1, 2, 3, 1 ... reads of $DF1C that say busy, as the Ultimate's
+    firmware takes its time: a reader that looks at data and state in two
+    reads sees one in the old state and one in the new. The first read
+    after it comes shows its state without the data and status bits: the
+    Ultimate's FPGA sets them a clock after the state (response_valid is
+    registered), and a C64 read lands in that clock now and then; here
+    always, so a reader must look twice before it takes "none there"."""
+
+    def __init__(self, files=None, reu=None):
+        self.files = {k.upper(): v for k, v in (files or {}).items()}
+        self.reu = reu
+        self.cwd = {1: "/", 2: "/"}
+        self.cmd = bytearray()
+        self.data, self.status, self.parts = [], [], []
+        self.state = 0                           # 0 idle, 1 busy, 2 last, 3 more
+        self.file, self.pos = {1: None, 2: None}, {1: 0, 2: 0}
+        self.log = []
+        self.read_bytes = 0
+        self.pending = None                      # a reply on its way: (part, status)
+        self.wait = 0                            # busy reads before it comes
+        self.waits = 0
+
+    def attach(self, m):
+        m.mem.subscribe_to_write([0xDF1C], lambda a, v: self.control(v))
+        m.mem.subscribe_to_write([0xDF1D], lambda a, v: self.cmd.append(v))
+        m.mem.subscribe_to_read([0xDF1C], lambda a: self.reg())
+        m.mem.subscribe_to_read([0xDF1D], lambda a: 0xC9)
+        m.mem.subscribe_to_read([0xDF1E], lambda a: self.data.pop(0) if self.data else 0)
+        m.mem.subscribe_to_read([0xDF1F], lambda a: self.status.pop(0) if self.status else 0)
+        if self.reu:
+            self.reu.attach(m)
+        else:
+            m.mem.subscribe_to_read(range(0xDF00, 0xDF0B), lambda a: 0xFF)
+
+    def reg(self):
+        if self.pending is not None:
+            if self.wait:
+                self.wait -= 1
+                return 0x10                      # busy
+            part, status = self.pending
+            self.pending = None
+            self.data, self.status = list(part), list(status)
+            self.state = 3 if self.parts else 2
+            return self.state << 4               # the data's bits a clock later
+        return (0x80 if self.data else 0) | (0x40 if self.status else 0) | self.state << 4
+
+    def path(self, t, name):
+        p = name if name.startswith("/") else self.cwd[t].rstrip("/") + "/" + name
+        return p.upper()
+
+    def control(self, v):
+        if v & 0x04:                             # abort
+            self.data, self.status, self.parts, self.state = [], [], [], 0
+            self.pending = None
+        if v & 0x01 and self.state == 0:         # push
+            cmd, self.cmd = bytes(self.cmd), bytearray()
+            self.log.append(cmd)
+            self.run(cmd)
+        elif v & 0x02 and self.state in (2, 3):  # accept: the next part, or idle
+            self.data, self.status = [], []
+            if self.state == 3:
+                self.give(self.parts.pop(0))
+            else:
+                self.state = 0
+
+    def give(self, part, status=b""):
+        self.data, self.status, self.state = [], [], 1
+        if not self.parts and getattr(self, "endstatus", None):
+            status, self.endstatus = status + self.endstatus, None
+        self.pending = (part, status)
+        self.waits += 1
+        self.wait = 1 + self.waits % 3
+
+    def run(self, cmd):
+        if len(cmd) < 2 or cmd[0] not in (1, 2):
+            return self.give(b"", b"21,UNKNOWN COMMAND")
+        t, op, arg = cmd[0], cmd[1], cmd[2:]
+        if op == 0x11:                           # CHANGE_DIR
+            p = self.path(t, arg.decode("latin-1"))
+            if any(k.startswith(p.rstrip("/") + "/") for k in self.files):
+                self.cwd[t] = p
+                return self.give(b"", b"00,OK")
+            return self.give(b"", b"83,NO SUCH DIRECTORY")
+        if op == 0x02:                           # OPEN_FILE attrib name
+            p = self.path(t, arg[1:].decode("latin-1"))
+            if p in self.files:
+                self.file[t], self.pos[t] = self.files[p], 0
+                return self.give(b"", b"00,OK")
+            self.file[t] = None
+            return self.give(b"", b"FILE DOESN'T EXIST")
+        if op == 0x06:                           # FILE_SEEK, 32 bits
+            if self.file[t] is None:
+                return self.give(b"", b"85,NO FILE OPEN")
+            self.pos[t] = int.from_bytes(arg[:4], "little")
+            return self.give(b"", b"00,OK")
+        if op == 0x04:                           # READ_DATA len
+            if self.file[t] is None:
+                return self.give(b"", b"85,NO FILE OPEN")
+            n = arg[0] | arg[1] << 8
+            data = self.file[t][self.pos[t]:self.pos[t] + n]
+            self.pos[t] += len(data)
+            self.read_bytes += len(data)
+            chunks = [data[i:i + 512] for i in range(0, len(data), 512)] or [b""]
+            self.parts = chunks[1:]
+            self.endstatus = b"00,OK"            # (as the Ultimate: with the last part's end)
+            return self.give(chunks[0])
+        if op == 0x21:                           # LOAD_REU address, length (32 bits each)
+            if self.file[t] is None:
+                return self.give(b"", b"85,NO FILE OPEN")
+            a, n = int.from_bytes(arg[:4], "little") & 0xFFFFFF, int.from_bytes(arg[4:8], "little")
+            data = self.file[t][self.pos[t]:self.pos[t] + n]
+            self.pos[t] += len(data)
+            self.read_bytes += len(data)
+            if self.reu:
+                self.reu.mem[a:a + len(data)] = data
+            return self.give(b"$%6x BYTES LOADED TO REU $%6x" % (len(data), a), b"00,OK")
+        if op == 0x03:                           # CLOSE_FILE
+            ok = self.file[t] is not None
+            self.file[t] = None
+            return self.give(b"", b"00,OK" if ok else b"84,NO FILE TO CLOSE")
+        return self.give(b"", b"21,UNKNOWN COMMAND")
+
+
+class C64Memory(ObservableMemory):
+    """The 6510's view: as the flat RAM (with the I/O hooks), except
+    $D000-$DFFF while $01's LORAM and HIRAM are both 0 ($34, $30): then the
+    RAM under the I/O, which nothing else sees. The flat RAM's $D000-$DFFF
+    stands for the I/O (and is what the Z80 sees there)."""
+
+    def __init__(self, subject):
+        super().__init__(subject=subject)
+        self.under = bytearray(0x1000)
+        self.kernal = None                       # a byte: what the kernal ROM reads as,
+                                                 # $E000-$FFFF while HIRAM is 1 (off: RAM)
+
+    def __getitem__(self, a):
+        if type(a) is int and 0xD000 <= a < 0xE000 and not self._subject[1] & 3:
+            return self.under[a - 0xD000]
+        if self.kernal is not None and type(a) is int and a >= 0xE000 and self._subject[1] & 2:
+            return self.kernal
+        return super().__getitem__(a)
+
+    def __setitem__(self, a, v):
+        if type(a) is int and 0xD000 <= a < 0xE000 and not self._subject[1] & 3:
+            self.under[a - 0xD000] = v
+            return
+        super().__setitem__(a, v)
+
+
 class Machine:
     all = []
 
-    def __init__(self, int_wired=True, prg=None, jiffy=False):
+    def __init__(self, int_wired=True, prg=None, jiffy=False, uci=None):
         self.int_wired = int_wired
         self.ram = bytearray(0x10000)            # C64 memory (the 6510's view)
         self.ram[0x00], self.ram[0x01] = 0x2F, 0x37   # the 6510's port as RUN leaves it
-        self.mem = ObservableMemory(subject=self.ram)
+        self.mem = C64Memory(self.ram)
         self.cpu = MPU(memory=self.mem)
         self.z = z80.Z80Machine()
         self.drive = Drive()
@@ -326,7 +528,24 @@ class Machine:
         self.lbl = labels()
         self.channels, self.cin, self.cout, self.name, self.lfs, self.st = {}, None, None, b"", (0, 0, 0), 0
         self.printed = ""                        # what CHROUT put on the C64's screen
-        prg = prg or open(os.path.join(ROOT, "build", "obj", "zx64.prg"), "rb").read()
+        self.entry = 2061                        # a boot file's SYS 2061
+        if prg is None:                          # zx64 as the boot file leaves it: ZX64
+            prg = open(os.path.join(ROOT, "build", "obj", "zx64.prg"), "rb").read()   # in RAM,
+            stub = open(os.path.join(ROOT, "build", "obj", "zx81.prg"), "rb").read()  # the boot
+            ss = stublabels()                    # file's loader at $CC00; boot() goes on from
+            at = ss["ldimg"] - 0x0801 + 2        # where it has loaded the files (its go)
+            self.ram[ss["ldcode"]:ss["ldend"]] = stub[at:at + ss["ldend"] - ss["ldcode"]]
+            self.entry = ss["go"]
+            tail = prg[2 + 0x4000 - 0x0801:]     # and what its hput did: ZX64's helpers
+            bl = boot_labels()                   # under the I/O, its second area (a page
+            hp = (bl["hend"] - 0xD000 + 255) // 256   # on) to ZX64HI, RESTORE's NMI to zx64's
+            self.mem.under[:min(len(tail), hp * 256)] = tail[:hp * 256]
+            hi = tail[hp * 256:]
+            at = self.lbl["zx64hi"] + 0x1000
+            self.ram[at:at + len(hi)] = hi
+            nmi = bl["nmi"]
+            self.ram[0x0318], self.ram[0x0319] = nmi & 0xFF, nmi >> 8
+            self.ram[0xFFFA], self.ram[0xFFFB] = nmi & 0xFF, nmi >> 8
         load = prg[0] | prg[1] << 8
         self.ram[load:load + len(prg) - 2] = prg[2:]
         self.ram[0xBA] = 8
@@ -346,12 +565,15 @@ class Machine:
         m.subscribe_to_read([0xDD00], lambda a: self.iec.read())
         m.subscribe_to_read([0xD012], lambda a: self._d012())
         self.rasters = []                        # what the 6510 read from $D012
+        self.uci = uci                           # an Ultimate's Command Interface, if any
+        if uci:
+            uci.attach(self)
 
         z = self.z
         z.set_read_callback(self._z80_read)
         z.set_write_callback(self._z80_write)
         self.d1 = self.lbl["d1active"]           # frame() sets it to 2: the ROM is in DISPLAY-1
-        self.reads = {0xC011, 0xC012, 0xC019, 0xCC00, 0xCC01} | set(range(0xC800, 0xCC00))   # colour RAM too
+        self.reads = {0xC011, 0xC012, 0xC019, 0xC099, 0xC091, 0xC092, 0xCC00, 0xCC01} | set(range(0xC800, 0xCC00))   # colour RAM too
         self.writes = {0xC019, 0xC01A, 0xCC00, self.d1} | set(range(0xCE00, 0xCF00))
         for a in self.reads:
             z.mark_addrs(a, 1, z.READ_MARK)
@@ -397,11 +619,11 @@ class Machine:
             return self._kbd()
         if a == 0xCC00:                          # port A: what was written, the
             return porta_read(self)              # stick's lines pulled low
-        if a == 0xC019:
+        if a & 0x3F == 0x19:                     # $C019 (or its mirror $C099)
             return self._d019()
-        if a == 0xC011:                          # bit 7 reads as the line's bit 8,
-            return self.z.memory[a] & 0x7F | (0x80 if self.line() > 255 else 0)  # not as written
-        return self.line() & 0xFF                # $C012
+        if a & 0x3F == 0x11:                     # $C011 (or its mirror $C091): bit 7 reads
+            return self.z.memory[0xC011] & 0x7F | (0x80 if self.line() > 255 else 0)  # as the line's bit 8, not as written
+        return self.line() & 0xFF                # $C012 (or $C092)
 
     def _z80_write(self, a, v):
         self.z.memory[a] = v
@@ -556,7 +778,7 @@ class Machine:
     def boot(self, frames=400, banner=False):
         """To the K cursor, and (unless banner) until the version shown on
         the top row is gone."""
-        self.cpu.pc, self.cpu.sp = 2061, 0xF6
+        self.cpu.pc, self.cpu.sp = self.entry, 0xF6
         self.run_6510(limit=20_000_000)          # (the boot file may load zx64 by JiffyDOS)
         self.until(lambda: self.cursor() and self.ready(), frames, "the K cursor")
         if not banner:
@@ -716,6 +938,18 @@ def labels():
             for m in re.finditer(r"^(\w+):\s+equ\s+\$([0-9A-Fa-f]+)", text, re.M)}
 
 
+def boot_labels():
+    """c64/boot.asm's labels (acme's symbol list), names as written."""
+    text = open(os.path.join(ROOT, "build", "obj", "boot.sym")).read()
+    return {m.group(1): int(m.group(2), 16) for m in re.finditer(r"^\s*(\w+)\s*=\s*\$([0-9a-fA-F]+)", text, re.M)}
+
+
+def stublabels():
+    """c64/stub.asm's labels (acme's symbol list), names as written."""
+    text = open(os.path.join(ROOT, "build", "obj", "stub.sym")).read()
+    return {m.group(1): int(m.group(2), 16) for m in re.finditer(r"^\s*(\w+)\s*=\s*\$([0-9a-fA-F]+)", text, re.M)}
+
+
 def jlabels():
     """c64/jcore.asm's labels (acme's symbol list), names as written."""
     text = open(os.path.join(ROOT, "build", "obj", "jcore.sym")).read()
@@ -817,11 +1051,17 @@ def lk_store(mem, kb_key):
 def lastk_sweep(m, step, mem, store, d1, eline, frames):
     """In 1 REM's edit line: a letter, then the IRQ forced in after each
     instruction from kb_key's store to the ROM's read, d1active 0 (as with
-    a key from the queue: the IRQ scans). Returns (instructions in the
-    window, what went wrong or '')."""
+    a key from the queue: the IRQ scans). Where the raster's own IRQ comes
+    in the window first, that place again with the next letter (the start's
+    timing decides where it falls). Returns (instructions in the window,
+    what went wrong or '')."""
     want = bytearray(b"\x1d\xea")                # 1 REM
-    for k in range(64):
-        ch = LK_LETTERS[k % 26]
+    k = tries = 0
+    while k < 64:
+        ch = LK_LETTERS[tries % 26]
+        tries += 1
+        if tries > k + 64:
+            return k, f"the raster's own IRQ in the window each time ({tries - 1} keys)"
         m.keys = {C64KEY[ZXKEY[ch]]}
         for _ in range(500_000):
             if m.z.pc == store:
@@ -830,22 +1070,31 @@ def lastk_sweep(m, step, mem, store, d1, eline, frames):
         else:
             return k, f"{ch}: never handed"
         m.keys = set()
+        irqs = m.irqs
         step()                                   # the store
+        past = False
         for _ in range(k):
             step()
             if m.z.pc == LK_READ:
-                return k, ""                     # past the window: every place tried
-        if not m.z.iff1:
+                past = True
+                break
+        own = m.irqs != irqs                     # the raster's IRQ came in the window
+        if past and not own:
+            return k, ""                         # past the window: every place tried
+        if not own and not m.z.iff1:
             return k, f"{ch}: interrupts off after {k} instructions"
-        mem[d1] = 0
-        m.latch |= 1
-        m.irq()
+        if not own:
+            mem[d1] = 0
+            m.latch |= 1
+            m.irq()
         want.append(0x26 + ord(ch) - ord("A"))
         try:
             frames(lambda: eline() == bytes(want) + b"\x7f", 50, f"{ch} in the edit line")
         except AssertionError:
-            return k, (f"{ch}: the IRQ after {k} instructions: LAST_K ${m.z.bc:04X}, PC ${m.z.pc:04X}, "
-                       f"edit line {eline().hex()}")
+            return k, (f"{ch}: the IRQ after {k} instructions{' (its own)' if own else ''}: LAST_K "
+                       f"${m.z.bc:04X}, PC ${m.z.pc:04X}, edit line {eline().hex()}")
+        if not own:
+            k += 1
     return 64, "no end to the window"
 
 
@@ -905,7 +1154,7 @@ def main():
             pass
     m = NoCart()
     m.ram[0xA002:0xA004] = b"\x7b\xe3"         # BASIC's warm start, $E37B
-    m.cpu.pc, m.cpu.sp = 2061, 0xF6
+    m.cpu.pc, m.cpu.sp = m.entry, 0xF6
     for _ in range(100_000):
         if m.cpu.pc == 0xE37B:
             break
@@ -1132,7 +1381,7 @@ def main():
     m = Machine(int_wired=True)
     m.boot(banner=True)
     # (the one VERSION, zx64's, zx128's and zx128vic's; the release's number is written here on purpose)
-    check("the version on the top row as zx64 starts", m.screen()[0].strip() == "zx64 1.2",
+    check("the version on the top row as zx64 starts", m.screen()[0].strip() == "zx64 1.3",
           f"{m.screen()[0]!r}")
     m.until(lambda: not m.z.memory[lb["ovl"]], 200, "the version gone")
 
@@ -1286,6 +1535,28 @@ def main():
     check("IN A,($FE) in a program: SHIFT and NEWLINE down; $00FE is the ROM's again after it",
           m.screen()[0] == str(0xFEFE) and m.z.memory[0x00FE] == kall_rom,
           f"{m.screen()[0]!r} (want {0xFEFE}), ${m.z.memory[0x00FE]:02X}")
+
+    # a program calling DISPLAY-2 ($023E) itself and taking LAST_K once
+    # FRAMES has moved, as Artic's Planet of Death does: on a ZX81 (in
+    # FAST mode, the only one it runs in) a held key comes once
+    code = bytes.fromhex("CD3E02 2A3440 ED5B0271 220271 B7 ED52 28EE"
+                         "210071 34 18E8")
+    m.z.memory[0x7000:0x7000 + len(code)] = code
+    taken = []
+    for slow in (True, False):
+        m.z.memory[0x7100] = 0
+        m.poke16(0x7102, m.peek16(0x4034))
+        m.z.memory[0x403B] = 0x40 if slow else 0x00
+        m.z.iff1 = m.z.iff2 = slow
+        m.z.pc = 0x7000
+        m.run(20)
+        m.keys = {C64KEY[ZXKEY["L"]]}
+        m.run(12)
+        m.keys = set()
+        m.run(30)
+        taken.append(m.z.memory[0x7100])
+    check("a program's own DISPLAY-2 calls: a key held 12 frames taken once, in SLOW and in FAST mode",
+          taken == [1, 1], f"taken {taken}")
 
     # ---- FAST and SLOW
     m = Machine(int_wired=True)
@@ -1486,12 +1757,12 @@ def main():
     m.until(lambda: m.cursor() and m.ready(), 400, "the K cursor after F7")
     check("F7 with the ROM as it was: no disk access", m.drive.opens == opens
           and m.z.memory[0x00FE] == rom[0x00FE], f"{m.drive.opens - opens} opens")
-    font = bytes(m.z.memory[0xD800:0xE000])                  # the charset, C64 $E800
+    font = bytes(m.mem.under[0x800:0x1000])                  # the charset, C64 $D800 under the I/O
     for a in list(range(0x00DF, 0x1000, 0x100)) + list(range(0x000F, 0x1000, 0x100)):
         m.z.memory[a] ^= 0x55
     m.z.memory[0x0000:0x0005] = bytes(5)                     # the calculator's own writes: ignored
-    m.z.memory[0xD80F] = 0xD8                                # aydemo's A = $D8: char 1's bottom row
-    m.z.memory[0xDC0F] = 0xDC                                # and its inverse's
+    m.mem.under[0x80F] ^= 0xFF                               # char 1's bottom row and its inverse's
+    m.mem.under[0xC0F] ^= 0xFF                               # spoilt (no program reaches them now)
     m.barlog = []
     m.tap("F7", 3)
     m.until(lambda: m.cursor() and m.ready(), 600, "the K cursor after F7, the ROM read again")
@@ -1500,8 +1771,8 @@ def main():
           back and m.drive.opens == opens + 1 and m.barlog and not m.channels,
           f"ROM {'back' if back else 'still wrong'}, {m.drive.opens - opens} opens, {len(m.barlog)} bar writes")
     check("F7 with the ROM read again: the C64's charset made again from it",
-          bytes(m.z.memory[0xD800:0xE000]) == font,
-          f"{sum(x != y for x, y in zip(m.z.memory[0xD800:0xE000], font))} bytes differ")
+          bytes(m.mem.under[0x800:0x1000]) == font,
+          f"{sum(x != y for x, y in zip(m.mem.under[0x800:0x1000], font))} bytes differ")
     m.tap("F7", 3)
     m.until(lambda: m.cursor() and m.ready(), 600, "the K cursor after F7 again")
     check("F7 again after the ROM was read again: no disk access", m.drive.opens == opens + 1,
@@ -1541,7 +1812,8 @@ def main():
     ok, opens, top = f7_rom(m, {b"ZX64": prg})
     back = bytes(m.z.memory[0x0005:0x2000]) == rom[0x0005:]
     check("F7 in 1K (the stack in the first buffer, Z80 $4000): read into the other ($6000), the ROM back",
-          back and opens == 1 and bytes(m.z.memory[0x6005:0x8000]) == rom[0x0005:] and top.startswith("1k ram "),
+          back and opens == 1 and bytes(m.z.memory[0x6005:0x7FFE]) == rom[0x0005:0x1FFE]
+          and top.startswith("1k ram "),                 # ($7FFE: in 1K the IN mirror's row, past the RAM)
           f"ROM {'back' if back else 'wrong'}, {opens} opens, {top!r}")
 
     # ---- the JiffyDOS reader (c64/jcore.asm): put in place by start; jtalk
@@ -1607,10 +1879,10 @@ def main():
           and jbits(m) == portbits(m) and portbits(m)[0] == 4 and portbits(m)[3] == 0,
           f"JFLAG {seen[0]}, {len(seen[1])} of {len(data)} bytes, "
           f"{'same' if seen[1] == data else 'different'}, JST ${seen[2]:02X}, ATN {seen[3]}")
-    check("jget's raster guard: each byte starts on a line 0-4 mod 8, its mark before the bad line (7); "
-          "on 5-7 it waits", len(gos) == len(data) and held
-          and all(line(t) & 7 < 5 and line(t + 58) & 7 != 7 for t in gos),
-          f"{len(gos)} bytes, lines mod 8 {sorted({line(t) & 7 for t in gos})}, {held} reads held back")
+    check("jget's raster guard: each byte's $D012 read (15 cycles before it lets DATA go) on a line 0-4 "
+          "mod 8, its mark before the bad line (7); on 5-7 it waits", len(gos) == len(data) and held
+          and all(line(t - 15) & 7 < 5 and line(t + 58) & 7 != 7 for t in gos),
+          f"{len(gos)} bytes, lines mod 8 {sorted({line(t - 15) & 7 for t in gos})}, {held} reads held back")
     seen = [jread(m, data, jiffy=False)[0::3], jread(m, data, present=False)]
     check("jtalk, a plain drive: no; no drive at all: no, and the lines let go",
           seen[0] == (0, [0x48, 0x62]) and seen[1][0] == 0 and seen[1][3] == [] and m.iec.out == 0,
@@ -2007,7 +2279,7 @@ def main():
     m.boot()
     m.tap("F5")
     check("F5 without zx64mon on the disk: said on the top row, the ZX81 goes on",
-          m.screen()[0].strip().startswith("no zx64mon") and m.z.memory[0xC018] == 0x8A and m.ready(),
+          m.screen()[0].strip().startswith("no zx64mon") and m.z.memory[0xC018] == 0x86 and m.ready(),
           f"{m.screen()[0]!r}")
     # zx64mon from another build (the core's addresses it calls move with
     # every build) has the right tags, "ZM"
@@ -2029,7 +2301,7 @@ def main():
             m.run(5)
             top = m.screen()[0].strip()
             seen.append((m.drive.opens - opens, top.startswith("zx64mon: other zx64") and top.endswith("f5"),
-                         m.z.memory[0xC018] == 0x8A, m.ready(), top))
+                         m.z.memory[0xC018] == 0x86, m.ready(), top))
             m.run(150)                           # (the message runs out)
         except AssertionError as e:
             seen.append(str(e).splitlines()[0])
@@ -2049,7 +2321,7 @@ def main():
     check("F5: zx64mon loaded to $3000, its own screen (VIC bank 0, $0400, 40x25), the registers",
           m.drive.opens == opens + 2 and bytes(m.z.memory[0x3000:mlb["kmods"]]) == mon[2:mlb["kmods"] - 0x3000 + 2]
           and m.z.memory[0xC018] == 0x14 and m.z.memory[0xCD00] & 3 == 3
-          and scr[0].startswith("#ZX64MON 1.2") and scr[2].startswith(";") and scr[4].startswith("'"),
+          and scr[0].startswith("#ZX64MON 1.3") and scr[2].startswith(";") and scr[4].startswith("'"),
           f"{scr[:5]}")
     f0, d0 = m.frames, m.peek16(mlb["nframes"])
     m.run(100)
@@ -2229,6 +2501,28 @@ def main():
     check("; changes the registers in order (PC, AF ...)",
           m.peek16(mlb["r_pc"]) == 0x2222 and m.peek16(mlb["r_af"]) == 0x3333, "")
     m.mtype(f";{pc:04X} {af:04X}\r")           # back as they were
+    # V: the ZX81's system variables, three a line, each word as memory
+    # has it, the prompt after; the names' "_" as the C64 character ROM's
+    # line along the bottom ($64: its $1F, what the "_" would be, is a left
+    # arrow), "#" in mscreen. Then ": 4004 00 70" (RAMTOP $7000) and V again
+    def vrun():
+        m.mtype("V\r", settle=20)
+        scr = m.mscreen()
+        i = max(i for i, r in enumerate(scr) if r.lstrip(".") == "V")
+        w = lambda a: f"{m.peek16(a):04X}"
+        want = [f"#D#FILE {w(0x400C)}  DF#CC  {w(0x400E)}  VARS   {w(0x4010)}",
+                f"#E#LINE {w(0x4014)}  STKEND {w(0x401C)}  RAMTOP {w(0x4004)}",
+                f"#PPC    {w(0x4007)}  FRAMES {w(0x4034)}", "."]
+        return scr[i + 1:i + 5], want, m.z.memory[MSCR + 40 * (i + 1) + 2]
+    ramtop = m.peek16(0x4004)
+    rows, want, under = vrun()
+    m.mtype(":4004 00 70\r", settle=20)
+    rows2, want2, _ = vrun()
+    m.mtype(f":4004 {ramtop & 0xFF:02X} {ramtop >> 8:02X}\r", settle=20)
+    check("V: the system variables, D_FILE DF_CC VARS, E_LINE STKEND RAMTOP, PPC FRAMES, as memory has "
+          "them (the _ as the C64's $64); after : 4004 00 70, RAMTOP 7000",
+          rows == want and under == 0x64 and rows2 == want2 and "RAMTOP 7000" in rows2[1]
+          and m.peek16(0x4004) == ramtop, f"{rows} (want {want}), _ ${under:02X}; {rows2[1:2]}")
     # D: the monitor's own disassembler, instruction by instruction
     cases = [
         ("00", "NOP"), ("08", "EX AF,AF'"), ("10FE", "DJNZ $7000"), ("1800", "JR $7002"),
@@ -2372,6 +2666,12 @@ def main():
     m.mtype('W "T1" 7000 700F\r', settle=30)
     t1 = m.drive.files.get(b"T1", b"")
     w_ok = t1 == b"\x00\x80" + bytes([1, 2, 3]) + b"\x5A" * 13 and last(1) == ["00, OK,00,00"]
+    pat = bytes(range(0x10, 0x20))                # W above C64 $E000: the RAM there, not the
+    m.z.memory[0xDA00:0xDA10] = pat              # kernal (zx64's second area's free room, Z80 $DA00)
+    m.mem.kernal = 0xEA
+    m.mtype('W "T9" DA00 DA0F\r', settle=30)
+    m.mem.kernal = None
+    w_hi = m.drive.files.get(b"T9", b"") == b"\x00\xea" + pat   # (the C64 address)
     m.mtype("F 7000 701F 00\r")
     m.mtype('L "T1" 7100\r', settle=30)
     l1 = bytes(m.z.memory[0x7100:0x7110]) == t1[2:] and last(1) == ["#LOADED 7100-710F"]
@@ -2398,6 +2698,8 @@ def main():
           w_ok and l1 and l2 and l3 and l4 and d_ok and a1 == ["00, OK,00,00"]
           and a2 == ["01, FILES SCRATCHED,01,00"] and b"T1" not in m.drive.files,
           f"W {w_ok} L {l1} {l2} {l3} {l4} $ {d_ok} {scr[:2]} @ {a1!r} {a2!r}")
+    check("the monitor's W above C64 $E000 (Z80 $DA00, under the kernal): the RAM's bytes saved, "
+          "not the kernal ROM's", w_hi, f"{m.drive.files.get(b'T9', b'')[:6].hex()}")
     # RUN/STOP partway through $: the 6510 closes the directory on its own
     # then, with the kernal switched in (with the kernal switched out it
     # would run into RAM). A directory long enough to stop.
@@ -2431,7 +2733,7 @@ def main():
     m.run(100)                                   # the first F5's message runs out
     r = enter(m, "P 2 SHIFT+K 2")
     check("? (help); X: back to the ZX81, its picture, colours and raster IRQ as they were; PRINT 2+2",
-          any(r.startswith("Z N") for r in m.mscreen()) and m.z.memory[0xC018] == 0x8A
+          any(r.startswith("Z N") for r in m.mscreen()) and m.z.memory[0xC018] == 0x86
           and m.z.memory[0xCD00] & 3 == 0 and m.z.memory[lb["scheme"]] == 0 and not framed(m)
           and m.z.memory[0xC011] == 0x17 and m.screen()[0] == "4" and r == "0/0",
           f"$D011 ${m.z.memory[0xC011]:02X}, {m.screen()[0]!r} {r}")
@@ -2998,6 +3300,249 @@ def main():
           said == "LOADING ZX64/ZX64 NOT LOADED/" and not m.z80_on and m2.cursor()
           and m2.ram[0x4003] == 0, f"{said!r}, {m2.printed!r}")
 
+    # ---- the 6510's helpers in the RAM under the I/O ($D000-$D7FF): the boot
+    # file puts them there from ZX64's end, and zx64's second area, from the
+    # page after them, at ZX64HI; nothing else writes that RAM but chars, the
+    # font at $D800 (64-127 blank, 128-191 inverse)
+    hlen = boot_labels()["hend"] - 0xD000
+    tail = body[2 + 0x4000 - 0x0801:]
+    helpers, hiimg = tail[:hlen], tail[(hlen + 255) // 256 * 256:]
+    m = stubboot(True, {**every, b"MAZOGS": open(os.path.join(ROOT, "games", "mazogs.p"), "rb").read()})
+    zfont = bytes(m.z.memory[0x1E00:0x2000])
+    hz = m.lbl["zx64hi"]
+
+    def font_ok(m):
+        f = m.mem.under[0x800:0x1000]
+        return (f[:0x200] == zfont and f[0x400:0x600] == bytes(b ^ 0xFF for b in zfont)
+                and not any(f[0x200:0x400]) and all(b == 0xFF for b in f[0x600:]))
+    placed = bytes(m.mem.under[:len(helpers)]) == helpers
+    hi_placed = len(hiimg) > 0 and bytes(m.z.memory[hz:hz + len(hiimg)]) == hiimg
+    font0 = font_ok(m)
+    try:
+        m.type("J SHIFT+P M A Z O G S SHIFT+P NEWLINE")
+    except AssertionError:
+        pass                                     # (it runs as it loads)
+    m.run(150)
+    was = m.z.memory[0x0100]
+    m.z.memory[0x0100] ^= 0x55                   # the ROM written over: F7 reads it again
+    opens = m.drive.opens
+    m.tap("F7", 3)
+    m.until(lambda: m.cursor() and m.ready(), 600, "the K cursor after F7")
+    kept = bytes(m.mem.under[:len(helpers)]) == helpers and not any(m.mem.under[len(helpers):0x800])
+    check("the helpers under the I/O: put there by the boot file, still all there after a LOAD and "
+          "an F7 that read the ROM again",
+          placed and kept and m.drive.opens == opens + 1 and m.z.memory[0x0100] == was,
+          f"placed {placed}, kept {kept}, F7 {m.drive.opens - opens} opens")
+    check("the boot file: zx64's second area from behind the helpers to ZX64HI (C64 $E800), and the font "
+          "under the I/O at $D800 from the ROM's, also after a LOAD and F7",
+          hi_placed and font0 and font_ok(m) and bytes(m.z.memory[hz:hz + len(hiimg)]) == hiimg,
+          f"area {hi_placed} ({len(hiimg)} bytes), font {font0} {font_ok(m)}")
+
+    # ---- the boot file on an Ultimate: the three files through its DOS,
+    # from zx64/zx64.d64 at the top of a stick, if they are this build's
+    D64 = "/USB1/zx64/zx64.d64/"
+    def uciboot(ufiles, drive=every, jiffy=False, reu=None):
+        u = UCI(ufiles, reu)
+        m = Machine(int_wired=True, prg=stub, jiffy=jiffy, uci=u)
+        m.drive.files.update(drive)
+        m.boot()
+        return m, u
+    ufiles = {D64 + "zx64.prg": body, D64 + "zx64mon.prg": mon, D64 + "zx64mon2.prg": mon2,
+              "/USB0/games/other.prg": b"\x00\x40"}
+    m, u = uciboot(ufiles)
+    said = m.printed.replace("\r", "/")
+    opens = m.drive.opens
+    tried = [c[3:].decode() for c in u.log if c[:2] == b"\x01\x11"]
+    m.tap("F5")
+    check("the boot file on an Ultimate: ZX64 and both monitor files through its DOS from zx64/zx64.d64, "
+          "the drive not used; zx64 starts, and the first F5 needs no disk",
+          said == "LOADING ZX64/LOADING ZX64MON/LOADING ZX64MON2/" and opens == 0
+          and u.read_bytes == len(body) + len(mon) + len(mon2) and tried == ["USB0/zx64/zx64.d64", "USB1/zx64/zx64.d64"]
+          and m.drive.opens == 0 and m.mscreen()[0].startswith("#ZX64MON") and u.state == 0 and u.file[1] is None,
+          f"{said!r}, {opens} opens, {u.read_bytes} bytes, {tried}, F5 {m.drive.opens} opens, state {u.state}")
+    r = REU()
+    m, u = uciboot(ufiles, reu=r)
+    said = m.printed.replace("\r", "/")
+    opens = m.drive.opens
+    ops = [c[1] for c in u.log if c[0] == 1]
+    m.tap("F5")
+    check("the boot file on an Ultimate with its REU on: the three files loaded into the REU by its DOS "
+          "and fetched into place, no byte reads, the drive not used; zx64 starts, F5 needs no disk",
+          said == "LOADING ZX64/LOADING ZX64MON/LOADING ZX64MON2/" and opens == 0
+          and ops.count(0x21) == 3 and 0x04 not in ops and u.read_bytes == len(body) + len(mon) + len(mon2)
+          and [(c, n) for c, e, n in r.fetches] == [(0xFD, 2), (0x0801, len(body) - 2), (0xFD, 2),
+                                                    (mon[0] | mon[1] << 8, len(mon) - 2), (0xFD, 2),
+                                                    (mon2[0] | mon2[1] << 8, len(mon2) - 2)]
+          and m.drive.opens == 0 and m.mscreen()[0].startswith("#ZX64MON") and u.state == 0 and u.file[1] is None,
+          f"{said!r}, {opens} opens, ops {ops}, fetches {[(hex(c), n) for c, e, n in r.fetches]}, "
+          f"F5 {m.drive.opens} opens, state {u.state}")
+    other = bytearray(body)
+    other[100] ^= 1
+    r = REU()
+    m, u = uciboot(dict(ufiles, **{D64 + "zx64.prg": bytes(other)}), reu=r)
+    said = m.printed.replace("\r", "/")
+    check("the boot file on an Ultimate with its REU on: a ZX64 there that isn't this build's (its "
+          "length and place right, its sum not): fetched, then ZX64 from the drive",
+          said == "LOADING ZX64/" and m.drive.opens == 1 and len(r.fetches) == 2
+          and m.ram[0x0801 + 98] == body[100] and m.cursor() and u.state == 0,
+          f"{said!r}, {m.drive.opens} opens, fetches {r.fetches}")
+    r = REU()
+    m, u = uciboot(dict(ufiles, **{D64 + "zx64.prg": b"\x00\xce" + b"\xea" * 40}), reu=r)
+    check("the boot file on an Ultimate with its REU on: a ZX64 there of another length (for the "
+          "loader's place): nothing fetched, the drive's ZX64",
+          m.drive.opens == 1 and m.cursor() and not r.fetches
+          and b"\xea" * 40 not in bytes(m.ram[0xCE00:0xCE40]), f"{m.drive.opens} opens, fetches {r.fetches}")
+    m, u = uciboot(dict(ufiles, **{D64 + "zx64.prg": bytes(other)}))
+    said = m.printed.replace("\r", "/")
+    check("the boot file on an Ultimate: a ZX64 there that isn't this build's: ZX64 from the drive "
+          "(a plain one), the monitor left for F5, as without the Ultimate's DOS",
+          said == "LOADING ZX64/" and m.drive.opens == 1 and u.read_bytes == len(other)
+          and m.ram[0x0801 + 98] == body[100] and m.cursor() and u.state == 0,
+          f"{said!r}, {m.drive.opens} opens, {u.read_bytes} bytes")
+    m, u = uciboot({"/USB0/games/other.prg": b"\x00\x40"})
+    said = m.printed.replace("\r", "/")
+    check("the boot file on an Ultimate with no zx64 folder: the drive, as before (four places tried)",
+          said == "LOADING ZX64/" and m.drive.opens == 1 and m.cursor()
+          and len([c for c in u.log if c[1] == 0x11]) == 4 and u.read_bytes == 0, f"{said!r}, {u.log}")
+    m, u = uciboot(dict(ufiles, **{D64 + "zx64.prg": b"\x00\xce" + b"\xea" * 40}))
+    check("the boot file on an Ultimate: a ZX64 there for the loader's place ($CE00): not stored, "
+          "the drive's ZX64 instead",
+          m.drive.opens == 1 and m.cursor() and b"\xea" * 40 not in bytes(m.ram[0xCE00:0xCE40]), f"{m.drive.opens} opens")
+
+    # ---- LOAD and F7 through the Ultimate's DOS, while the drive's disk is the
+    # d64 file as it is (their BAMs, 18/0, alike); the drive otherwise
+    mazogs = open(os.path.join(ROOT, "games", "mazogs.p"), "rb").read()
+    def ucisession(bam_alike=True, zx64=body, reu=None):
+        d = Drive().bam
+        image = bytes(0x16500) + (d if bam_alike else bytes(256)) + bytes(0x100)
+        u = UCI({D64 + "zx64.prg": zx64, D64 + "zx64mon.prg": mon, D64 + "zx64mon2.prg": mon2,
+                 D64 + "mazogs.prg": mazogs, "/USB1/zx64/zx64.d64": image}, reu)
+        m = Machine(int_wired=True, prg=stub, jiffy=True, uci=u)
+        m.drive.files.update({**every, b"MAZOGS": mazogs})
+        names = []
+        o = m.drive.open
+        m.drive.open = lambda name, sa: (names.append(name), o(name, sa))[1]
+        m.boot()
+        return m, u, names
+    m, u, names = ucisession()
+    before, read0 = len(names), u.read_bytes
+    try:
+        m.type("J SHIFT+P M A Z O G S SHIFT+P NEWLINE")
+    except AssertionError:
+        pass                                     # (it runs as it loads)
+    m.run(100)
+    got = u.read_bytes - read0
+    opened = [n for n in names[before:]]
+    check("LOAD through the Ultimate's DOS: the drive's BAM and the d64 file's alike, MAZOGS from the "
+          "DOS (the drive only asked for its BAM, by U1), read up to E_LINE, the DOS's file closed",
+          b"MAZOGS" not in opened and b"#" in opened and got >= 256 + 0x4014 - 0x4009
+          and any(c[3:] == b"MAZOGS.prg" for c in u.log if c[:2] == b"\x01\x02") and u.state == 0
+          and u.file[1] is None and u.file[2] is None and m.peek16(0x400C) > 0x407D and not m.channels,
+          f"drive opens {opened}, {got} bytes by the DOS, state {u.state}, D_FILE ${m.peek16(0x400C):04X}")
+    was = m.z.memory[0x0100]
+    m.z.memory[0x0100] ^= 0x55                   # the ROM written over: F7 reads it again
+    before = len(names)
+    m.tap("F7", 3)
+    m.until(lambda: m.cursor() and m.ready(), 600, "the K cursor after F7")
+    check("F7 through the Ultimate's DOS: the ROM read again from ZX64 in the d64, not the drive",
+          b"ZX64" not in names[before:] and m.z.memory[0x0100] == was and u.state == 0,
+          f"drive opens {names[before:]}")
+    m, u, names = ucisession(bam_alike=False)
+    before = len(names)
+    try:
+        m.type("J SHIFT+P M A Z O G S SHIFT+P NEWLINE")
+    except AssertionError:
+        pass
+    m.run(100)
+    check("LOAD with another disk in the drive (the BAMs differ): MAZOGS from the drive, not the DOS",
+          b"MAZOGS" in names[before:] and not any(c[3:] == b"MAZOGS.prg" for c in u.log if c[:2] == b"\x01\x02")
+          and m.peek16(0x400C) > 0x407D and u.state == 0, f"drive opens {names[before:]}")
+    m, u, names = ucisession()                    # the monitor's W, then L through the DOS
+    m.tap("F5")
+    m.mtype("F 7000 70FF FA\r")
+    m.mtype('W "FOO" 7000 70FF\r', settle=60)
+    foo = m.drive.files.get(b"FOO", b"")
+    u.files[(D64 + "FOO.PRG").upper()] = foo     # the d64 file caught up with the drive
+    m.mtype("F 7000 70FF 00\r")
+    n0 = len(u.log)
+    m.mtype('L "FOO" 7000\r', settle=100)
+    l_ok = bytes(m.z.memory[0x7000:0x7100]) == foo[2:] and len(foo) == 258
+    by_dos = any(c[3:] == b"FOO.prg" for c in u.log[n0:] if c[:2] == b"\x01\x02")
+    screen_l = m.mscreen()
+    m.mtype('L "FOO"\r', settle=100)
+    screen_p = m.mscreen()
+    check("the monitor's L through the Ultimate's DOS (W through the drive, the d64 file caught up): "
+          "L \"FOO\" 7000 loaded and said so; L \"FOO\" alone: not a program",
+          l_ok and by_dos and any(r.startswith("#LOADED 7000-70FF") for r in screen_l)
+          and any(r == "#? NOT A PROGRAM" for r in screen_p) and u.state == 0 and not m.channels,
+          f"bytes {l_ok}, by the DOS {by_dos}, {[r for r in screen_l if r.startswith('#')][-1:]}, "
+          f"{[r for r in screen_p if r.startswith('#')][-1:]}")
+    # ---- the same with the Ultimate's REU on: each file into the REU by the
+    # DOS (LOAD_REU), then a byte at a time from there
+    def ops_after(u, n0, name):
+        """The DOS's commands (target 1) after OPEN_FILE name from log entry n0 on."""
+        log = u.log[n0:]
+        i = next((k for k, c in enumerate(log) if c[:2] == b"\x01\x02" and c[3:] == name), None)
+        return None if i is None else [c[1] for c in log[i + 1:] if c[0] == 1]
+    r = REU()
+    m, u, names = ucisession(reu=r)
+    uci3 = m.ram[boot_labels()["uci"]]
+    before, n0 = len(names), len(u.log)
+    try:
+        m.type("J SHIFT+P M A Z O G S SHIFT+P NEWLINE")
+    except AssertionError:
+        pass
+    m.run(100)
+    ops = ops_after(u, n0, b"MAZOGS.prg")
+    e_line = m.peek16(0x4014)
+    same = bytes(m.z.memory[0x4009:e_line]) == mazogs[:e_line - 0x4009] or m.peek16(0x400C) > 0x407D
+    big = [(hex(c), n) for c, e, n in r.fetches if n > 1000]
+    check("LOAD through the Ultimate's DOS with its REU on: MAZOGS into the REU (LOAD_REU, no READ_DATA), "
+          "its 13 bytes to E_LINE a byte at a time, the rest up to E_LINE in one fetch, the file closed; "
+          "uci 3 from the boot",
+          uci3 == 3 and b"MAZOGS" not in names[before:] and ops and ops[0] == 0x21 and 0x04 not in ops
+          and big[-1:] == [(hex(0x5016), (mazogs[11] | mazogs[12] << 8) - 0x4016)]
+          and m.peek16(0x400C) > 0x407D and same and u.state == 0 and u.file[1] is None and not m.channels,
+          f"uci {uci3}, ops after the open {ops}, big fetches {big}, D_FILE ${m.peek16(0x400C):04X}, state {u.state}")
+    was = m.z.memory[0x0100]
+    m.z.memory[0x0100] ^= 0x55
+    before, n0 = len(names), len(u.log)
+    m.tap("F7", 3)
+    m.until(lambda: m.cursor() and m.ready(), 600, "the K cursor after F7")
+    ops = ops_after(u, n0, b"ZX64.prg")
+    check("F7 through the Ultimate's DOS with its REU on: the ROM again from ZX64 by the REU",
+          b"ZX64" not in names[before:] and m.z.memory[0x0100] == was and ops and ops[0] == 0x21
+          and 0x04 not in ops and u.state == 0, f"ops after the open {ops}, drive opens {names[before:]}")
+    m.tap("F5")
+    m.mtype("F 7000 70FF FA\r")
+    m.mtype('W "FOO" 7000 70FF\r', settle=60)
+    foo = m.drive.files.get(b"FOO", b"")
+    u.files[(D64 + "FOO.PRG").upper()] = foo
+    m.mtype("F 7000 70FF 00\r")
+    n0 = len(u.log)
+    r.fetches.clear()
+    m.mtype('L "FOO" 7000\r', settle=100)
+    ops = ops_after(u, n0, b"FOO.prg")
+    l_ok = bytes(m.z.memory[0x7000:0x7100]) == foo[2:] and len(foo) == 258
+    lf = [(hex(c), n) for c, e, n in r.fetches if c == 0x8000]
+    check("the monitor's L through the Ultimate's DOS with its REU on: L \"FOO\" 7000 by the REU, "
+          "its 256 bytes in one fetch",
+          l_ok and ops and ops[0] == 0x21 and 0x04 not in ops and lf == [(hex(0x8000), 256)]
+          and u.state == 0 and not m.channels, f"bytes {l_ok}, ops after the open {ops}, fetches to $8000 {lf}")
+    m, u, names = ucisession(zx64=bytes(other))   # another build's zx64.d64 there, its BAM alike
+    before = len(names)
+    try:
+        m.type("J SHIFT+P M A Z O G S SHIFT+P NEWLINE")
+    except AssertionError:
+        pass
+    m.run(100)
+    check("LOAD when the zx64 folder holds another build (ZX64 came from the drive): MAZOGS from the drive, "
+          "the DOS not asked, even with the BAMs alike",
+          b"MAZOGS" in names[before:] and b"#" not in names[before:]
+          and not any(c[3:] == b"MAZOGS.prg" for c in u.log if c[:2] == b"\x01\x02") and not m.channels,
+          f"drive opens {names[before:]}")
+
+
     # ---- tools/pcheck.py, on a program made for it: each IN and OUT, and
     # what zx64 makes of it
     import pcheck
@@ -3009,7 +3554,8 @@ def main():
         "210000 7E DBFE"                         # LD HL,table / LD A,(HL) / IN A,($FE)
         "0107E0 3EC5 ED79"                       # LD BC,$E007 / LD A,$C5 / OUT (C),A: ZXpand
         "3E20 D3FD"                              # LD A,$20 / OUT ($FD),A: into zx64's code
-        "3ED5 D3FD"                              # LD A,$D5 / OUT ($FD),A: its second area
+        "3ED8 D3FC"                              # LD A,$D8 / OUT ($FC),A: its second area
+        "3ED9 D3FD"                              # LD A,$D9 / OUT ($FD),A: a gap in it
         "CDBB02 D3FD"                            # CALL KEYBOARD / OUT ($FD),A: A not known
         "ED47 ED5E"                              # LD I,A / IM 2
         "C9 DBFE DF")                            # RET; data: IN-like bytes, the table
@@ -3030,13 +3576,17 @@ def main():
           and has("warn", "A is not known") and has("warn", "LD I,A") and has("warn", "IM 2")
           and has("warn", "USR 8192"), "")
     lb0 = Machine.all[0].lbl
-    rated = [(a, pcheck.area(a)[0]) for a in (0xD4FD, 0xD4FF, 0xD500, 0xD6FF, 0xD700, 0xD7FF, 0xD800)]
-    check("pcheck: zx64's second area (ZX64HI to ZX64HIEND, as zx64.lbl has them) as harmful as the core; "
-          "the monitor's buffers under it, its stack and the font above it harmless; an OUT into it ($D5FD)",
+    want = [(0xD4FD, 0), (0xD500, 0), (0xD7FF, 0), (0xD800, 2), (0xD807, 0), (0xD80F, 0), (0xD810, 2),
+            (0xD817, 0), (0xD8CF, 0), (0xD8DF, 0), (0xD8FB, 0), (0xD8FC, 2), (0xD8FD, 0), (0xD8FF, 0),
+            (0xD900, 2), (0xDFFC, 2), (0xDFFD, 0), (0xDFFF, 0)]
+    rated = [(a, pcheck.area(a)[0]) for a, _ in want]
+    check("pcheck: zx64's second area (ZX64HI to ZX64HIEND, as zx64.lbl has them) as harmful as the core, "
+          "but its gaps for the known ports harmless, as the monitor's buffers and stack under it; an OUT into it "
+          "($D8FC), one into a gap ($D9FD)",
           (getattr(pcheck, "ZX64HI", None), getattr(pcheck, "ZX64HIEND", None)) == (lb0.get("zx64hi"),
                                                                                   lb0.get("zx64hiend"))
-          and rated == [(0xD4FD, 0), (0xD4FF, 0), (0xD500, 2), (0xD6FF, 2), (0xD700, 0), (0xD7FF, 0), (0xD800, 0)]
-          and has("warn", "writes $D5FD", "second code area"), f"{rated}")
+          and rated == want and has("warn", "writes $D8FC", "second code area")
+          and has("note", "writes $D9FD", "a gap"), f"{rated}")
     check("pcheck: IN-like bytes after the RET are data, not an IN; USR VAL \"16514\" followed",
           sum(1 for _, a, m in found if a is not None and m.startswith("IN")) == 4
           and has("note", "1 IN/OUT-like byte pairs outside"), "")
@@ -3080,26 +3630,106 @@ def main():
     check("no /INT: F5 stops a running program, X lets it go on, and F5 does it again", seen == [True, True],
           f"{seen}")
 
-    # ---- zx64's second area, ZX64HI (Z80 $D500, C64 $E500: RAM under the
-    # kernal): start puts it there from behind the JiffyDOS reader in ZX64.
-    # Its code must be in place from the first frame on, after a LOAD and
-    # after F7 (the ROM read again); the monitor's stack, from MSTACK down,
-    # must stay 64 bytes clear of the area's end (ZX64HIEND)
+    # ---- a lost byte in frame's wait loop. The cartridge can lose a fetch
+    # whenever the bus comes back to the Z80 (the Ultimate's freeze or DMA,
+    # seen on hardware): the byte reads as a NOP, or as $FF (RST $38: irqh,
+    # a stray, back to the next byte). The loop (rompatch.inc) is written
+    # so that any one byte lost leaves it harmless, and this keeps it so:
+    # each byte of frame lost, both ways, with and without /INT, and each
+    # operand of the loop read wrong. Not frame's first two instructions,
+    # the F5 test: those lost open the monitor (X comes back), known.
+    def lost(m, at, mode):
+        """The byte at `at` lost as mode says, when the Z80 next gets
+        there; then back at the K cursor with P typing PRINT? (None: the
+        Z80 didn't come by within 12 frames.)"""
+        z, end = m.z, m.frames + 12
+        while z.pc != at:
+            if m.frames >= end:
+                return None
+            m.step1()
+        if mode == "nop":
+            z.pc = at + 1
+        elif mode == "ff":
+            sp = (z.sp - 2) & 0xFFFF
+            z.memory[sp], z.memory[sp + 1] = (at + 1) & 0xFF, (at + 1) >> 8
+            z.sp, z.pc = sp, 0x0038
+        else:                                    # an operand byte: read as 0 or $FF
+            at, v = mode
+            old = z.memory[at]
+            z.memory[at] = v
+            m.step1()
+            z.memory[at] = old
+        m.run(60)
+        if not m.ready():
+            return f"pc ${z.pc:04X}"
+        try:
+            m.press("P")
+        except AssertionError:
+            return "P not taken"
+        m.run(4)
+        ok = any("print" in r.lower() for r in m.screen())
+        m.type("SHIFT+0")
+        m.run(4)
+        return "" if ok else "P not shown"
+    core = open(os.path.join(ROOT, "build", "obj", "zx64.bin"), "rb").read()
+    LEN = {0x3A: 3, 0xB7: 1, 0xC4: 3, 0x3E: 2, 0x32: 3, 0xFB: 1, 0x4F: 1, 0x06: 2, 0x11: 3, 0xB9: 1, 0xC0: 1,
+           0xD5: 1, 0x1F: 1, 0xD0: 1, 0x17: 1, 0xCE: 2, 0xFE: 2, 0x9F: 1, 0x04: 1, 0xA0: 1, 0x47: 1, 0xB8: 1,
+           0xAF: 1, 0x3D: 1, 0x3C: 1, 0xCD: 3, 0xD4: 3, 0xC9: 1, 0x1A: 1, 0x21: 3, 0xD8: 1, 0xE5: 1, 0xE1: 1, 0xD1: 1, 0x18: 2, 0x30: 2, 0x12: 1}
+    lb = labels()
+    insns, a = [], lb["frame"]
+    while a < lb["notbad"]:
+        insns.append((a, LEN[core[a - 0x2000]]))
+        a += LEN[core[a - 0x2000]]
+    bad = {"nop": [], "ff": [], "operand": []}
+    for wired in (True, False):
+        m = Machine(int_wired=wired)
+        m.boot()
+        for at, n in insns[2:]:
+            cases = [("nop", "nop"), ("ff", "ff")]
+            if lb["fr_wait"] <= at < lb["fr_poll"] and n > 1 and core[at - 0x2000] != 0x11:
+                cases += [("operand", (at + i, v)) for i in range(1, n) for v in (0, 0xFF)]
+            for kind, mode in cases:
+                r = lost(m, at, mode)
+                if r:
+                    bad[kind].append(f"{'INT' if wired else 'no /INT'} ${at:04X} {mode}: {r}")
+                    m = Machine(int_wired=wired)
+                    m.boot()
+    check("a byte of frame lost (read as a NOP), with and without /INT: the ZX81 goes on taking keys",
+          not bad["nop"], "; ".join(bad["nop"]))
+    check("a byte of frame lost (read as $FF: RST $38, a stray IRQ): the same",
+          not bad["ff"], "; ".join(bad["ff"]))
+    check("an operand byte of the wait loop read as 0 or $FF: the same",
+          not bad["operand"], "; ".join(bad["operand"]))
+
+    # ---- zx64's second area, ZX64HI (Z80 $D800, C64 $E800: RAM under the
+    # kernal): the boot file puts it there from ZX64's end. Its code must be
+    # in place from the first frame on, after a LOAD and after F7 (the ROM
+    # read again); the monitor's stack, from MSTACK down, must stay 64 bytes
+    # clear of its buffers (MBUF's page)
     zbin = open(os.path.join(ROOT, "build", "obj", "zx64.bin"), "rb").read()
     lb = Machine.all[0].lbl
     hi0, hiend, hilim = lb.get("zx64hi"), lb.get("hiend"), lb.get("zx64hiend")
-    hi = bytearray(zbin[lb["coreend"] - 0x2000:] if "coreend" in lb else b"")
-    if "mstamp" in lb and hi:                    # the build stamp build.py puts in: the monitor's
-        hi[lb["mstamp"] - hi0:lb["mstamp"] - hi0 + 2] = mon[8:10]
-    hi = bytes(hi)
+    # the area as ZX64 carries it after the helpers' pages, what hput copies
+    # (build.py's stamp and romsum_v in it, its gaps $FF)
+    tail = open(os.path.join(ROOT, "build", "obj", "zx64.prg"), "rb").read()[2 + 0x4000 - 0x0801:]
+    hi = tail[(boot_labels()["hend"] - 0xD000 + 255) // 256 * 256:]
 
-    def hi_in(m):
-        return bool(hi) and hi0 + len(hi) == hiend and bytes(m.z.memory[hi0:hiend]) == hi
+    gap = [a - hi0 for a in range(hi0 or 0, hiend or 0) if a & 0xFF in pcheck.GAPS]
+
+    def hi_in(m):                                # (its gaps aside: build.py makes them $FF, and
+        mem = bytearray(m.z.memory[hi0:hiend])   # programs' OUTs land there)
+        want = bytearray(hi)
+        for i in gap:
+            mem[i] = want[i] = 0
+        return bool(hi) and hi0 + len(hi) == hiend and mem == want
+    pg = [a for a in range(hi0 or 0, 0xE000) if a & 0xFF in (0x07, 0x0F, 0x17, 0xCF, 0xDF, 0xFB, 0xFD, 0xFF)]
     m = Machine(int_wired=True)
     m.boot()
     seen = [hi_in(m)]
     m.drive.files[b"SPEED"] = open(os.path.join(ROOT, "build", "obj", "speed.p"), "rb").read()
     m.drive.files[b"ZX64"] = open(os.path.join(ROOT, "build", "obj", "zx64.prg"), "rb").read()
+    for a in pg:                                 # OUTs into its gaps, as aydemo's OUT ($0F),A
+        m.z.memory[a] = a >> 8                   # with A = $D8 (none of them $xxFE, the IN mirror)
     try:                                         # (LOAD and F7 use lstat, in the area)
         r = enter(m, "J SHIFT+P S P E E D SHIFT+P")  # (it runs as it loads: 0/160)
         seen.append(hi_in(m) and r == "0/160")
@@ -3111,15 +3741,15 @@ def main():
         seen.append(hi_in(m) and m.drive.opens == opens + 1 and m.z.memory[0x0100] == was)
     except AssertionError as e:
         r = str(e).splitlines()[0]
-    check("zx64's second area: its code at ZX64HI (C64 $E500) from the boot on, after a LOAD, after F7's "
-          "ROM read", seen == [True] * 3, f"{seen}, {r}, {len(hi)} bytes, ${hi0 or 0:04X}-${hiend or 0:04X}")
+    check("zx64's second area: its code at ZX64HI (C64 $E800) from the boot on, after a LOAD with OUTs "
+          "in its gaps (aydemo's $D80F), after F7's ROM read", seen == [True] * 3, f"{seen}, {r}, {len(hi)} bytes, ${hi0 or 0:04X}-${hiend or 0:04X}")
 
     m = Machine(int_wired=True)                  # the monitor's deepest stack use
     m.boot()
     m.drive.files.update({b"ZX64MON": mon, b"ZX64MON2": mon2})
     top = lb["mstack"]
-    low = hilim if hilim else lb["mbuf"] + 0xFE
-    m.z.memory[low:top] = b"\x5A" * (top - low)  # a canary from the area's end up
+    low = (lb["mbuf"] | 0xFF) + 1
+    m.z.memory[low:top] = b"\x5A" * (top - low)  # a canary from the buffers' page up
     m.tap("F5")
     for cmd, settle in [("D 0000 0100", 200), ("M 0000 0100", 200), ("A 7000 LD (IX+12),$34", 30),
                         ("H 0000 1FFF CD 07", 300), ("= +65535", 20), ("?", 60), ("Z 10", 60),
@@ -3140,31 +3770,62 @@ def main():
     m.until(m.ready, 300, "the ROM ready for a key")
     deep = next((a for a in range(low, top) if m.z.memory[a] != 0x5A), top)
     check("the monitor's deepest stack use (D, M, A, H, =, ?, Z, $, W, L, @, a breakpoint hit, S, G) "
-          "stays 64 bytes above the second area's end (ZX64HIEND)",
-          hilim is not None and hit and deep >= hilim + 64 and report(m) == "0/0" and hi_in(m),
-          f"{top - deep} bytes deep, down to ${deep:04X}; the area to ${hilim or 0:04X}; {hit} {report(m)}")
+          "stays 64 bytes above the monitor's buffers (MBUF's page)",
+          hit and deep >= low + 64 and report(m) == "0/0" and hi_in(m),
+          f"{top - deep} bytes deep, down to ${deep:04X}; the buffers to ${low:04X}; {hit} {report(m)}")
 
     parts = getattr(build, "zx64_parts", None)  # build.py's stops: as built; the core a byte
-    jlen = len(open(os.path.join(ROOT, "build", "obj", "jcore.bin"), "rb").read())   # past $2E00, the
-    n = lb.get("coreend", 0x2000) - 0x2000       # area a byte past ZX64HIEND, the reader a byte
-    long = zbin[:n] + bytes(0xE01 - n) + zbin[n:]   # too long (the area past $4000)
+    n = lb.get("coreend", 0x2000) - 0x2000       # past $2E00, the area a byte past ZX64HIEND
+    long = zbin[:n] + bytes(0xE01 - n) + zbin[n:]
     stops = []
-    for sym, blob, jl in ((lb, zbin, jlen), (dict(lb, coreend=0x2E01), long, jlen),
-                          (dict(lb, hiend=(hilim or 0) + 1), zbin, jlen), (lb, zbin, 0x200 - len(hi) + 1)):
+    for sym, blob in ((lb, zbin), (dict(lb, coreend=0x2E01), long), (dict(lb, hiend=(hilim or 0) + 1), zbin)):
         try:
-            parts(sym, blob, jl)
+            parts(sym, blob)
             stops.append(None)
         except SystemExit as e:
             stops.append(str(e))
         except Exception as e:
             stops.append(f"{type(e).__name__}: {e}")
-    check("build.py stops zx64's core past $2E00, its second area past its end (ZX64HIEND) or past what "
-          "the boot file carries (to $4000, behind the JiffyDOS reader)", parts is not None and stops[0] is None
-          and "$2E00" in (stops[1] or "") and "ZX64HIEND" in (stops[2] or "") and "$4000" in (stops[3] or ""),
+    lst = open(os.path.join(ROOT, "build", "obj", "zx64.lst")).read()
+    for sym in (lb, dict(lb, zx64hi=0x2000, hiend=lb.get("coreend", 0x2000))):   # and its gaps: as
+        try:                                                                      # built, and the core
+            build.holes_ok(lst, sym)                                              # taken as the area
+            stops.append(None)
+        except SystemExit as e:
+            stops.append(str(e))
+        except Exception as e:
+            stops.append(f"{type(e).__name__}: {e}")
+    check("build.py stops zx64's core past $2E00, its second area past its end (ZX64HIEND) or with a byte "
+          "in a gap for OUTs", parts is not None and stops[0] is None and stops[3] is None
+          and "$2E00" in (stops[1] or "") and "ZX64HIEND" in (stops[2] or "") and "pcheck.GAPS" in (stops[4] or ""),
           f"{stops}")
+    # the second area's blocks (hw64.inc's hfit): as built, the second
+    # hfit there 1 (its block is longer), and what ends the block before it
+    # a RET Z
+    rows = lst.split("\n")
+    hf = [i for i, r in enumerate(rows) if re.match(r"([0-9a-f]{4})\t+\s*hfit \d+\s*$", r)
+          and int(r[:4], 16) >= lb.get("zx64hi", 0x10000)][1:2]
+    at, n = (hf[0], rows[hf[0]].split()[-1]) if hf else (None, "")
+    short, runon = lst, rows[:]
+    if at is not None:
+        short = "\n".join(rows[:at] + [rows[at].replace(f"hfit {n}", "hfit 1")] + rows[at + 1:])
+        k = max(i for i in range(at) if re.match(r"[0-9a-f]{4} [0-9a-f]{2}", rows[i]))
+        runon[k] = rows[k].split("\t")[0] + "\t\t\t        ret z"
+    stops = []
+    for text in (lst, short, "\n".join(runon)):
+        try:
+            build.hfits_ok(text, lb)
+            stops.append(None)
+        except SystemExit as e:
+            stops.append(str(e))
+        except Exception as e:
+            stops.append(f"{type(e).__name__}: {e}")
+    check("build.py stops zx64's second area with a block longer than its hfit, or code that can run on into "
+          "the next hfit", at is not None and stops[0] is None and "says 1" in (stops[1] or "")
+          and "ret z" in (stops[2] or "") and "run on" in (stops[2] or ""), f"{stops}")
     mok = getattr(build, "mbuf64_ok", None)      # and the monitor's buffers (MBUF to kprev + 8)
     stops = []                                   # into the area: as built, one byte more
-    for kp in (mlb["kprev"], lb.get("zx64hi", 0) - 7):
+    for kp in (mlb["kprev"], (lb.get("mbuf", 0) | 0xFF) + 1 - 7):
         try:
             mok(dict(mlb, kprev=kp), lb)
             stops.append(None)
@@ -3172,8 +3833,8 @@ def main():
             stops.append(str(e))
         except Exception as e:
             stops.append(f"{type(e).__name__}: {e}")
-    check("build.py stops zx64's monitor buffers (MBUF to kprev + 8) running into the second area (ZX64HI)",
-          mok is not None and stops[0] is None and "ZX64HI" in (stops[1] or ""), f"{stops}")
+    check("build.py stops zx64's monitor buffers (MBUF to kprev + 8) running past their page",
+          mok is not None and stops[0] is None and "MBUF's page" in (stops[1] or ""), f"{stops}")
 
     # ---- the frame (as zx128vic's): with border and background apart
     # (F2's C64 colours), a 40x25 box of background round the ZX81's 32x24
@@ -3198,7 +3859,7 @@ def main():
     seen = []
     for wired in (True, False):                  # (the boot, as Machine.boot)
         m = Machine(int_wired=wired)
-        m.cpu.pc, m.cpu.sp = 2061, 0xF6
+        m.cpu.pc, m.cpu.sp = m.entry, 0xF6
         m.run_6510(limit=20_000_000)
         m.until(lambda: m.z.memory[lb["ovl"]], 400, "the version on the top row")
         black = sum(1 for i in PICTURE_CELLS[32:] if m.z.memory[SCREEN + i] == 0x80
@@ -3359,7 +4020,7 @@ def main():
     except AssertionError as e:
         quiet["error"] = str(e).splitlines()[0]
     first = quiet.get("first", [""] * 25)
-    title = first[0].startswith("#ZX64MON 1.2") and first[1].startswith("#PC") and first[3].startswith("#AF'")
+    title = first[0].startswith("#ZX64MON 1.3") and first[1].startswith("#PC") and first[3].startswith("#AF'")
     steps = ("X", "F5 key", "F7", "F7 ROM", "F8", "LOAD", "SAVE", "Jiffy LOAD")
     bad = {k: quiet[k][1] for k in steps if k in quiet and not quiet[k][0]}
     titles = {k: sum(r.startswith("#ZX64MON") for r in quiet[k][1]) for k in steps if k in quiet}
@@ -3374,9 +4035,9 @@ def main():
           f"{titles}; 6510 {quiet.get('6510')} {quiet.get('Jiffy 6510')}; LOAD {quiet.get('load')} "
           f"{quiet.get('jload')}, SAVE {quiet.get('save')}, the ROM's bar {quiet.get('rom bar')}")
     h = quiet.get("help", [""] * 25)
-    want = ["?", f"#ZX64MON {build.VERSION}   ? HELP   X OR F5: BACK"] + mon_help(False) + ["."]
-    check("? (help): the title, then the C128 builds' help lines (the shared text, its tab to column 13; no "
-          "V on zx64), the prompt", h[:len(want)] == want and not any(h[len(want):]),
+    want = ["?", f"#ZX64MON {build.VERSION}   ? HELP   X OR F5: BACK"] + mon_help() + ["."]
+    check("? (help): the title, then the help lines (the text all three builds share, its tab to column "
+          "13), the prompt", h[:len(want)] == want and not any(h[len(want):]),
           f"{[r for r in h if r][:3]} ... {len([r for r in h if r])} rows; first wrong "
           f"{next(((i, a, b) for i, (a, b) in enumerate(zip(h, want)) if a != b), None)}")
     n, rows = quiet.get("reload", (0, [""] * 25))

@@ -70,7 +70,9 @@ Also `.writemem`, `.unmount`, `.pause`, `.resume`, `.type`, `.run`, and
 ## Two things the API doesn't say
 
 - **Every read or write of memory is a DMA**, `pause` too. On a C128 the
-  Z80 doesn't survive one: it runs on, fetching garbage. While a C128's
+  Z80 doesn't survive one: it runs on, fetching garbage. On a C64 with
+  the CP/M cartridge, the Z80 can lose a byte at each one, as at the
+  menu's freeze (above). While a C128's
   Z80 may be running, give `--delay` seconds without polling first, and
   poll only for a flag set once the 8502 has the bus again.
 - **On a C128, `readmem` and `writemem` see the RAM bank the MMU's
@@ -81,15 +83,46 @@ Also `.writemem`, `.unmount`, `.pause`, `.resume`, `.type`, `.run`, and
 
 The Ultimate only passes I/O to a cartridge that pulls GAME or EXROM,
 and the CP/M cartridge doesn't, so zx64 says `NO Z80`. `zx64.cfg` sets
-the Ultimate up for it.
+the Ultimate up for it. It also turns off a cartridge chosen in the
+Ultimate's menu, which would otherwise start beside the CP/M cartridge,
+and turns on the Command Interface and the REU.
 
-1. Copy `zx64.cfg` and `zx64.d64` to the Ultimate's USB stick.
+`make ultimate` makes `build/zx64-ultimate.zip`: a folder `zx64` with
+`zx64.d64`, `zx64.cfg` and a `README.txt`.
+
+1. Unzip it at the top of the Ultimate's USB stick or SD card.
 2. `zx64.cfg`: **Load Settings**.
 3. `zx64.d64`: **Mount**, not Run Disk (it turns the cartridge port off).
 4. `LOAD "ZX81",8` and `RUN`.
 
+From `zx64/zx64.d64` at the top of `USB0`, `USB1`, `USB2` or `SD`, the
+boot file reads ZX64 and the monitor through the Ultimate's DOS (its
+Command Interface), not the drive, if they are the same build as the
+boot file. Anywhere else, the drive gives them as on any C64. With the
+REU on, the DOS loads each file into the REU and the boot file copies it
+into place from there: `RUN` to the `K` cursor in about 3 s.
+
+After such a boot, `LOAD`, F5's monitor files, the monitor's `L` and F7's
+ROM come through the DOS too, while the disk in the drive is that d64:
+zx64 compares the drive's BAM with the file's before each one. With
+another disk mounted, or for a moment after a `SAVE` (the drive writes
+the file a little later), they come from the drive. `SAVE`, `W` and `$`
+always use the drive. With the REU on, each file goes into the REU and
+from there into place: a game loads near instantly. zx64 uses the REU's
+first 64K for that: anything kept there, a GEOS RAM disk for one, is
+overwritten. The Ultimate keeps the REU's contents until the power is
+switched off.
+
 The settings last until the power is switched off. After a Run Disk,
 set Cartridge Preference to `Auto`, then start again from step 2.
+
+The Ultimate's menu freezes the C64 while it is up. When the bus comes
+back, the CP/M cartridge's Z80 can lose a byte, as after a CPU switch,
+and go on from the wrong place: the ZX81's keys are then dead after the
+menu, about one visit in 150. With the picture on HDMI, set User
+Interface Settings, Interface Type to `Overlay on HDMI`: the menu is
+drawn over the picture and the C64 runs on, so swapping disks in the
+menu is safe.
 
 With a JiffyDOS 1571 ROM in the Ultimate's flash, loading is faster.
 Add a line under `[Drive A Settings]`, with your file's name:

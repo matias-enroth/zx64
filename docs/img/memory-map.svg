@@ -29,9 +29,9 @@
   <rect class="ram" x="100" y="216" width="440" height="88"/>
   <text class="t b" x="116" y="256">16K more in 32K mode (F8)</text>
   <rect class="c64" x="100" y="304" width="440" height="22"/>
-  <text class="t" x="116" y="320">The C64's I/O chips: VIC, SID, CIAs, the CPU switch</text>
+  <text class="t" x="116" y="320">The C64's I/O chips; under them in RAM, the ZX81 font</text>
   <rect class="z" x="100" y="326" width="440" height="22"/>
-  <text class="t" x="116" y="342">The VIC's screen, the ZX81 font, zx64's second part</text>
+  <text class="t" x="116" y="342">The VIC's screen, zx64's second part</text>
   <rect class="z" x="100" y="348" width="440" height="22"/>
   <text class="t" x="116" y="364">zx64mon, second part</text>
   <rect class="c64" x="100" y="370" width="440" height="22"/>

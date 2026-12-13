@@ -148,7 +148,8 @@ FIX_SCN: equ 5+25               ; the table carried over (pic_fix): rows
 FIX_MAX: equ FIX_SCN+24/2+1     ; then those past the change moved (~57 T
                                 ; each): at most this, and the rows between
                                 ; found back (BACK_MAX each)
-SCR_MAX: equ 28                 ; the SCROLLs noted done to it (pic_scr)
+SCR_MAX: equ 26                 ; the SCROLLs noted done to it (pic_scr: at
+                                ; most 2,292 T, k 1 u 24; sim128's scr_max)
 X33_MAX: equ 14                 ; an expanded display's rows as it (pic_x33)
 COST_MODE: equ 10               ; a collapsed display's own, each frame
 CLK_U:   equ 5                  ; units a step (~5.5: a unit ~92 T, a step
@@ -176,7 +177,9 @@ HOT:     equ 8                  ; found in a frame, for the next BSY_N:
                                 ; is ~5.5 ms, ~9 ms at most
 BSY_N:   equ 2
 WR_SETUP: equ 11                ; the window: characters a run's own work
-                                ; costs (~290 cycles; a character ~27, so
+                                ; costs (~250 cycles from pde_k, ~320 in
+                                ; pw_run, 8 more than these count for:
+                                ; sim128's PW_OVER; a character ~27, so
                                 ; 9 a step, unpolled)
 FB_CHARS: equ 16                ; no window: characters written a frame at most,
 FB_COST: equ 3                  ; units each (polled: ~150 us)
@@ -299,8 +302,9 @@ ps_m:   ld a,(pic_unp)          ; no window: what waits first, polled
         call z,pic_pfl
         call pic_mode           ; (a collapsed display's check: paid first)
         jp c,ps_fl              ; no display to show: only what waits
-        ld hl,pic_stamp         ; this frame's mark
+        ld hl,pic_stamp         ; this frame's mark, 1 to 255 (pic_wrap)
         inc (hl)
+        call z,pic_wrap
         xor a                   ; hints: whole rows
         ld (pic_from),a
         ld (pic_hres),a
@@ -533,6 +537,24 @@ ps_sr:  and $7F
         ld a,(hl)
         and $80
         ld (hl),a
+        ret
+
+; The stamp round to 0: every mark 0 and the stamp 1, so no mark left
+; from 256 frames before is this frame's (pic_try would take its row as
+; done and the sweep step over it). Costs 8 units (~700 T, a frame in
+; 255; none below 0). Changes AF B HL.
+pic_wrap:
+        inc (hl)
+        ld hl,pic_mark
+        ld b,24
+pwr_l:  ld (hl),0
+        inc l
+        djnz pwr_l
+        ld a,(pic_left)
+        sub 8
+        jr nc,pwr_u
+        xor a
+pwr_u:  ld (pic_left),a
         ret
 
 ; Row A, unless it is done this frame already (NC then): pic_do.
@@ -1463,7 +1485,9 @@ pm_ok:  ld hl,(VARS)
         ld (pic_tvar),hl
         and a
         ret
-pm_exp: ld a,1
+pm_exp: xor a                   ; (no block operation's row: blk_step's
+        ld (pic_srow),a         ; is a collapsed display's)
+        inc a
         ld (pic_exp),a
         inc de
         ld (pic_rtab),de        ; (pic_ccrow's row 0)
@@ -1851,7 +1875,6 @@ pic_scr:
         ld hl,pic_sk
         ld a,(hl)
         ld (hl),0
-        ld (pic_want),a         ; (k)
         inc l
         ld c,(hl)               ; C: u (pic_su; 0: no use)
         inc c
@@ -1860,8 +1883,8 @@ pic_scr:
         cp c                    ; (k u or more: all of them)
         jr c,psr_k
         ld a,c
-        ld (pic_want),a
-psr_k:  call pic_rt             ; rows k to 24 less rows 0 to k - 1's bytes
+psr_k:  ld b,a                  ; B: k
+        call pic_rt             ; HL: row k's entry
         push hl
         ld e,(hl)
         inc l
@@ -1869,45 +1892,59 @@ psr_k:  call pic_rt             ; rows k to 24 less rows 0 to k - 1's bytes
         ld hl,(pic_rtab)
         and a
         sbc hl,de
-        ex de,hl
+        ex de,hl                ; DE: less rows 0 to k - 1's bytes
         pop hl
-        push hl
-        ld a,(pic_want)
-        sub 25
-        neg
-        ld b,a
-        call pic_add
-        pop hl                  ; rows k to u - 1 up to 0 on
-        ld a,(pic_want)
-        ld b,a
         ld a,c
         sub b
+        jr z,psr_0              ; (k is u: no row moves up)
         add a,a
-        ld de,pic_rtab
-        jr z,psr_1
+        add a,l
+        ld (psr_end+1),a        ; (row u's entry: where the moves end)
         push bc
-        ld c,a
-        ld b,0
-        ldir                    ; (HL: row u's entry, DE: row u - k's)
+        ld bc,pic_rtab          ; (B: the page; C: row 0's entry, on)
+psr_m:  ld a,(hl)               ; rows k to u - 1 up to row 0 on, moved
+        add a,e                 ; as they go (one pass: an LDIR after
+        ld (bc),a               ; would cost 42 T a row more)
+        inc l
+        inc c
+        ld a,(hl)
+        adc a,d
+        ld (bc),a
+        inc l
+        inc c
+        ld a,l
+psr_end: cp 0
+        jr nz,psr_m
         pop bc
-psr_1:  push hl
+psr_0:  push hl                 ; HL: row u's entry, not changed yet
         ld a,(hl)
         inc l
         ld h,(hl)
         ld l,a
+        add hl,de
         ex de,hl                ; k empty lines from where row u was
+        pop hl
+        ld a,l
+        sub b
+        sub b
+        ld l,a                  ; (row u - k's entry)
 psr_e:  ld (hl),e
         inc l
         ld (hl),d
         inc l
         inc de
         djnz psr_e
-        pop hl                  ; rows u to 24 past them
-        ld a,(pic_want)
+        ld a,e                  ; rows u to 24 past them: by DE less where
+        sub (hl)                ; row u was (HL: its entry again)
         ld e,a
-        ld d,0
-        ld a,25
-        sub c
+        inc l
+        ld a,d
+        sbc a,(hl)
+        ld d,a
+        dec l
+        ld a,pic_rtab+50&$FF
+        sub l
+        rrca
         ld b,a
         call pic_add
         ld hl,(pic_rtab+48)
@@ -2612,14 +2649,11 @@ bg_s:   call bo_shd
         ld b,a                  ; 1, compared first (pic_srow: + 1; it may
         ld a,(blk_u)            ; show D_FILE's of a moment before, a
         sub b                   ; PRINT's), and not the sweep this frame
-        ld b,a                  ; (bit 7: the hints have the next)
-        xor a
-        ld (blk_k),a
-        ld a,(pic_exp)
-        or a
-        ret nz
-        ld a,b
-        or $80
+        ld b,a                  ; (bit 7: the hints have the next); set
+        xor a                   ; whatever pic_exp says: it is last frame's,
+        ld (blk_k),a            ; and a 16K display's first SCROLL leaves
+        ld a,b                  ; it collapsed (an expanded display's
+        or $80                  ; pic_mode clears it: pm_exp)
         ld (pic_srow),a
         xor a
         ret

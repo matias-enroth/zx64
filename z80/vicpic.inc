@@ -3,7 +3,7 @@
 ; showb, ovl_put, ovl_top), and F2's colour schemes (nextcol, setcol,
 ; schemes). Shared by zx64 (z80/zx64.asm) and zx128vic (z80/zx128vic.asm).
 ; The colours are a macro, vic_colours, which the includer puts where its
-; core has them (zx64's: after kbd.inc); the rest assembles where this is
+; code has them (zx64's: in its second area); the rest assembles where this is
 ; included. Includes msgx.inc. The includer provides:
 ;
 ;   equates   SCREEN (the VIC's screen, 40 columns: the picture from

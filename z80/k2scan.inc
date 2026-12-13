@@ -30,10 +30,11 @@
 ; would drop a held key for a scan, and the type-ahead would take it
 ; twice: kbd_c128_glitch); a keypad key held costs about 8%. KPFAST 1
 ; (zx128vic: room in its own area): a key at a time in code, and the last
-; scan's one key again at once while its column still reads it; a single
-; read a column (a wrong one can only miss the cache: the columns are
-; read again; vic_keys_glitch), quicker (the keys' cost there is about
-; five times zx128's).
+; scan's one key again at once while its column still reads it, by a
+; single read (a wrong one can only miss the cache: the columns are read
+; again); the columns, when read, voted as zx128's (vic_keys_glitch).
+; Quicker: a held key is the cache's single read (the keys' cost there
+; is about five times zx128's).
 
         if KPFAST = 0
 k2scan: ld a,(jnow)
@@ -176,14 +177,15 @@ kf_end: ld a,$FF                ; none selected
         ret
 
 ; A = $D02F, one column: NZ and A its rows of E's (1), E without them;
-; Z if none (or E is empty: not read).
+; Z if none (or E is empty: not read). Voted (crd): one wrong read here
+; would give a held key's row to this column, another key for a scan
+; (keypad 8 as 0: vic_keys_glitch).
 kf_col: inc e
         dec e
         ret z
         ld (kf_lsel+1),a        ; (the last read: the one with E's last row)
         out (c),a
-        ld a,CIA1/256
-        in a,(1)
+        call crd                ; (keeps BC, DE, HL)
         cpl
         and e
         ret z

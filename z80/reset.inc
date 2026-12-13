@@ -8,7 +8,8 @@
 ;             shifted (kbd.inc), msgn, show, msg_1k (msg_16k and msg_32k
 ;             after it), romfix (the ROM again, when romsum says it
 ;             changed), and the cia1_rd/cia1_wr and rs_show macros
-;   build.py  puts the patched ROM's sum in romsum_v
+;   build.py  puts the patched ROM's sum in romsum_v (zx64 has it in its
+;             core, with COLDHI)
 
 ; F7: start the ZX81 again, as at power on, once the key is up (or the
 ; restarted ROM would see it still down). The ROM's start sets up the
@@ -93,5 +94,7 @@ rsm2:   inc hl
         or a
         sbc hl,de
         ret
-romsum_v:
+        if COLDHI = 0           ; (zx64's is in its core: the 6510 reads it,
+romsum_v:                       ; dorom's rchk)
         dw 0
+        endif

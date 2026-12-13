@@ -4,7 +4,7 @@
 inside a Commodore 128, on its own Z80.**
 
 The real Sinclair ZX81 ROM, running on the Z80 of Commodore's CP/M
-cartridge. Not an emulator: the ROM's own code runs, with eleven routines
+cartridge. Not an emulator: the ROM's own code runs, with thirteen routines
 patched to use the C64's VIC, keyboard and disk drive; the 6510 handles
 the disk. Plus a Supermon-style Z80 machine code monitor on F5.
 
@@ -49,6 +49,8 @@ socket, and the ZX81 is there at power-on.
   1K, the picture through the VIC's raster interrupt.
 - A fast loader where the drive supports it (JiffyDOS, as on an
   SD2IEC): about 7 times the kernal's speed.
+- On an Ultimate device, loading through its DOS and REU: a game in
+  about a second.
 - `LOAD` and `SAVE` from disk, with a progress bar.
 - Type-ahead and the ZX81's layout on the C64 keyboard
   ([overlay](docs/img/keyboard.png), [to print](docs/keyboard.pdf));
@@ -124,8 +126,8 @@ Tools that work on their own:
 Written with Anthropic's Claude, mostly in Claude Code. The idea, the
 hardware and the decisions are the author's; the design, code, tools and
 docs are drafted with Claude. The author tests on the real machines; on
-the C128, Claude also runs tests through the Ultimate-II+'s API
-(`extras/ultimate/`).
+the C128 and the C64 Ultimate, Claude also runs tests through the
+Ultimates' API (`extras/ultimate/`).
 Corrections from people who know the cartridge are welcome: open an
 issue.
 

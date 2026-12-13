@@ -86,7 +86,8 @@ kb_none:                        ; no key down: what the ROM's code above
 ; A game that reads the keyboard itself, IN A,($FE) with a row select in
 ; A (BoulderL), reads memory at A*256+$FE on the cartridge. Each scan puts
 ; the rows there, so it finds them: $FEFE, $FDFE ... $DFFE are the C64's
-; side (free RAM, the 6510's unused IRQ vector, char 255's glyph). A = 0
+; side (free RAM, the 6510's unused IRQ vector, a gap
+; in zx64's second area). A = 0
 ; reads every row at once: all of them ANDed go to KALL, but only once a
 ; program runs. The editor reads that byte only just after its key wait,
 ; which puts it back.

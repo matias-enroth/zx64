@@ -1,5 +1,6 @@
 ; setname.inc - a ZX81 name to the mailbox as PETSCII. Shared by zx64 and
-; zx128. The includer provides MBOX and zx2pet (vars.inc).
+; zx128. The includer provides MBOX and zx2pet (vars.inc; zx64's in its
+; second area, z80/zx64.asm).
 
 ; DE = name in ZX81 codes, C = length-1  ->  PETSCII name in the mailbox,
 ; 16 characters at most (the last one has bit 7 set by NAME: dropped).

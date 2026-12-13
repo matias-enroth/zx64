@@ -7,8 +7,8 @@
 ; starts the Z80 at $FFEE, which starts the ZX81 ROM (z80/zx128.asm).
 ; From then on the 8502 only wakes up when the Z80 hands back with a
 ; command in the mailbox (server: LOAD, SAVE, F7's ROM, the monitor's
-; disk commands, through the C128 kernal), and hands back again once it
-; is done.
+; disk commands, through the C128 kernal, or an Ultimate's DOS: uget),
+; and hands back again once it is done.
 ;
 ; The MMU (as VICE's x128 has it): $D506 = $0A (8K of common RAM at the
 ; top, none at the bottom); for the Z80 the page pointers on bank 1 and
@@ -96,6 +96,7 @@ entry:  cld
         sta RCR                 ; bottom (the VIC on bank 0; zx128vic's on
         ldx #$ff                ; bank 1 from vicinit)
         txs
+        jsr ufind               ; an Ultimate's DOS for the disk (uci)
         lda #$7f                ; no CIA interrupts
         sta $dc0d
         sta $dd0d
@@ -936,6 +937,10 @@ vr_src: lda $d000,x             ; (its page)
 ; each select too: the Z80 may have left a block operation going.
 ; (zx128vic: the VIC's top row instead, the word, the name and the bar
 ; in one row, as zx64's; the status over it as zx64's messages are.)
+; With an Ultimate's DOS (ufind, below), LOAD, F7's ZX128 and the
+; monitor's L read the file through the DOS instead while the drive's
+; disk is the d64 file in its zx64 folder (uget): no bar then, the file
+; is in BUF at once.
 
 KCR     = $0e           ; $FF00 for the kernal: bank 0, its ROM at $C000-
                         ; $FFFF, I/O (the code here is all below $4000)
@@ -1025,7 +1030,7 @@ doload: jsr dbeg
         jsr wrow
         lda #$80                ; (no bar before data)
         jsr row14
-        jsr tryopen
+        jsr ldopen
         bcc ld_got
         ldx MBC+2               ; not found: NAME.P
         cpx #15
@@ -1037,12 +1042,15 @@ doload: jsr dbeg
         inx
         inx
         stx MBC+2
-        jsr tryopen
+        jsr ldopen
         bcc ld_got
 ld_nf:  jsr dstat
         lda #ST_ERR
         jmp dend
-ld_got: ldx #0                  ; the 13 bytes, E_LINE the last two
+ld_got: lda ufile               ; the whole file in BUF already (the DOS's)
+        beq +
+        jmp ld_dos
++       ldx #0                  ; the 13 bytes, E_LINE the last two
         lda first
 ld_h:   sta hdr,x
         inx
@@ -1060,7 +1068,7 @@ ld_he:  jsr close2
         lda #ST_ERR
 ld_f:   jmp dend
 ld_hd:  jsr close2
-        jsr isprog
+ld_hu:  jsr isprog
         lda #ST_NOTP
         bcs ld_f
         lda hdr+11
@@ -1075,6 +1083,8 @@ ld_hd:  jsr close2
         lda eend+1
         sbc #$40
         jsr binit
+        lda ufile               ; (the DOS's: in BUF already)
+        bne +
         lda #<(BUF+$0b)
         sta lbase
         lda #>(BUF+$0b)
@@ -1139,6 +1149,37 @@ ld_le:  lda #ST_BIG             ; stopped at BUFEND: bigger than RAM
         jsr dstat
 ld_bad: lda #ST_ERR
         jmp dend
+
+; The file came through the DOS, all of it, to BUF+$0B, its first two
+; bytes at uaddr: the 13 bytes from there, then on as the drive's.
+ld_dos: lda ufail
+        bne ld_le               ; (kstop: past UEND)
+        lda lend                ; 11 bytes at least after the two
+        sec
+        sbc #<(BUF+$0b+11)
+        lda lend+1
+        sbc #>(BUF+$0b+11)
+        bcc ld_bad
+        lda uaddr
+        sta hdr
+        lda uaddr+1
+        sta hdr+1
+        ldx #10
+-       lda BUF+$0b,x
+        sta hdr+2,x
+        dex
+        bpl -
+        jmp ld_hu
+
+; The name in MBC opened for LOAD: through the DOS (uget: the whole file
+; into BUF+$0B, ufile 1), else the drive's (tryopen). C=1: not there.
+ldopen: lda #<(BUF+$0b)
+        sta lbase
+        lda #>(BUF+$0b)
+        sta lbase+1
+        jsr uget
+        bcs tryopen
+        rts
 
 ; C=1 if hdr (the file's first 13 bytes, $4009-$4015) isn't the start of
 ; a ZX81 program: D_FILE from $407D (past the system variables), VARS
@@ -1215,8 +1256,17 @@ close2: +kern CLRCHN
 
 ; The file named in MBC by the kernal's LOAD to lbase (bank 0), the bar
 ; following it (lhook). C=1 if it failed: kstop 1, stopped at BUFEND;
-; lerrno, the kernal's error (4: not there). lend: its end.
-kload:  lda ISTOP
+; lerrno, the kernal's error (4: not there). lend: its end. Through an
+; Ultimate's DOS instead if it can (uget): no bar then, it is there at
+; once (or after a second without the REU).
+kload:  jsr uget
+        bcs kl_k
+        lda #0
+        sta lerrno
+        lda ufail               ; C=1 if it failed (kstop: past UEND)
+        cmp #1
+        rts
+kl_k:   lda ISTOP
         sta stvec
         lda ISTOP+1
         sta stvec+1
@@ -1297,10 +1347,658 @@ lh_stop:
         lda #0                  ; (Z: stop)
         rts
 
+; ---- the Ultimate's DOS: as zx64's (c64/boot.asm, "the Ultimate"). If
+; at the start (ufind) an Ultimate's Command Interface answers and a zx64
+; folder at the top of a stick or the SD card holds zx128.d64
+; (zx128vic.d64), as uboot.asm looks for it, the DOS's target 1 stands in
+; that d64 and its target 2 in the folder (uci 1, and 3 with its REU),
+; however zx128 started: the disk, the function ROM or a cartridge. A
+; file is then read through the DOS, not the drive, if the drive's disk
+; is that d64 file as it is now: their BAMs (18/0) alike (ubam). Not
+; after another disk was mounted in the menu, nor for a moment after a
+; SAVE: the drive writes its tracks into the file later. With the REU, the DOS loads the file into it (REU
+; $000000 up, as on the C64: whatever was there is gone) and the 8502
+; fetches it into BUF; without, a byte at a time. Never past UEND: below
+; the I/O, which a fetch or a store with I/O in would reach.
+
+UCTL    = $df1c                 ; the Command Interface: control (write) and
+UCMD    = $df1d                 ; state (read); a command's bytes; the
+UDATA   = $df1e                 ; reply's data; its status
+USTAT   = $df1f
+UEND    = $d000                 ; the DOS's files end before this
+UPTR    = DST                   ; (usend's)
+
+; kload's way through the DOS: the file named in MBC (NAME.prg in the d64).
+; C=1: not this way (no DOS, another disk, not there, the name "$"...):
+; the drive's then. C=0: this way, ufile 1; ufail 0: its bytes after the
+; first two at lbase, up to lend, the two at uaddr; ufail 1: it failed
+; (kstop 1: it would go past UEND, nothing fetched).
+uget:   lda uci
+        lsr
+        bcc ug_no
+        lda MBC+3               ; (an empty name: not found, the drive's)
+        cmp #'$'
+        beq ug_no
+        lda #$3e
+        sta CR
+        jsr uidle
+        bcs ug_no
+        jsr ubam                ; ($FF00 $3E again after it)
+        bcs ug_no
+        lda #<uopen             ; OPEN_FILE (read) NAME.prg
+        ldx #>uopen
+        ldy #3
+        jsr usend
+        lda #<(MBC+3)
+        ldx #>(MBC+3)
+        ldy MBC+2
+        jsr usend
+        lda #<uprg
+        ldx #>uprg
+        ldy #4
+        jsr usendc
+        bcc +
+ug_no:  sec
+        rts
++       lda #0
+        sta ufail
+        lda #1
+        sta ufile
+        lda uci
+        and #2
+        bne ug_reu
+        jmp ug_byte
+ug_reu: lda #<ulreu             ; LOAD_REU at 0, up to 64K
+        ldx #>ulreu
+        ldy #10
+        jsr usendc
+        php
+        jsr uclosef
+        plp
+        bcc +
+        lda #1                  ; refused (an older Ultimate): bytes from
+        sta uci                 ; now on; the drive this time
+        lda #0
+        sta ufile
+        sec
+        rts
++       ldx #1                  ; the count from the reply ("$  7F0B BYTES
+        lda #0                  ; LOADED TO REU ..."), hex, spaces before
+        sta rcnt
+        sta rcnt+1
+--      lda ubuf,x
+        ldy #4
+-       asl rcnt
+        rol rcnt+1
+        dey
+        bne -
+        cmp #$3a                ; C: a letter
+        and #$0f
+        bcc +
+        adc #8                  ; (+9) A-F, a-f: 10-15
++       ora rcnt
+        sta rcnt
+        inx
+        cpx #7
+        bne --
+        lda rcnt                ; less its first two
+        sec
+        sbc #2
+        sta rcnt
+        lda rcnt+1
+        sbc #0
+        sta rcnt+1
+        bcc ug_bad              ; not even two
+        lda lbase               ; its end
+        clc
+        adc rcnt
+        sta lend
+        lda lbase+1
+        adc rcnt+1
+        sta lend+1
+        bcs ug_big
+        lda #<UEND              ; past UEND? (C=0: UEND < lend)
+        cmp lend
+        lda #>UEND
+        sbc lend+1
+        bcc ug_big
+        lda #<uaddr             ; the first two
+        sta DST
+        lda #>uaddr
+        sta DST+1
+        ldx #2
+        ldy #0
+        lda #0
+        jsr rget
+        lda lbase               ; the rest, from REU 2
+        sta DST
+        lda lbase+1
+        sta DST+1
+        ldx rcnt
+        ldy rcnt+1
+        lda #2
+        jsr rget
+        clc
+        rts
+ug_big: inc kstop
+ug_bad: inc ufail
+        clc
+        rts
+
+; uget's way without the REU: READ_DATA, a byte at a time to lbase (EAL
+; going up), the first two to uaddr; from UEND on read, not stored
+; (kstop 1).
+ug_byte:
+        lda #<uread             ; READ_DATA, up to 64K
+        ldx #>uread
+        ldy #4
+        jsr usend
+        lda #$01                ; push it
+        sta UCTL
+        jsr ubyte
+        bcs ub_e
+        sta uaddr
+        jsr ubyte
+        bcs ub_e
+        sta uaddr+1
+        lda lbase
+        sta EAL
+        lda lbase+1
+        sta EAL+1
+ub_l:   jsr ubyte
+        bcs ub_d
+        ldx kstop
+        bne ub_l                ; past UEND: read on, not stored
+        ldy #0                  ; (each time: ubyte's uwait counts in Y
+        sta (EAL),y             ; while a part takes long to come)
+        inc EAL
+        bne ub_l
+        inc EAL+1
+        lda EAL+1
+        cmp #>UEND
+        bcc ub_l
+        inc kstop
+        bne ub_l
+ub_e:   inc ufail               ; not even two
+ub_d:   lda #$02                ; done with the reply
+        sta UCTL
+        jsr uclosef
+        lda EAL
+        sta lend
+        lda EAL+1
+        sta lend+1
+        lda kstop
+        ora ufail
+        sta ufail
+        clc
+        rts
+
+; X/Y (low/high) bytes from REU A (in its first 256) to DST on, bank 0
+; (none: nothing). zx128vic's VIC looks at bank 1 by $D506's bit 6,
+; which the REU's fetches follow too: it is cleared for each, so they go
+; to bank 0, and they go in parts of 3K, each from raster line 250 on,
+; done by line 55, where the picture's first line is (24 rows from
+; y-scroll 7): the VIC shows bank 0 only in the border meanwhile. (PAL
+; has 117 lines from 250 to 55, NTSC 68: 7,371 and 4,420 cycles, a
+; byte a cycle.)
+rget:   sta $df04
+        lda #0
+        sta $df05
+        sta $df06
+        sta $df0a               ; both addresses count up
+        lda DST
+        sta $df02
+        lda DST+1
+        sta $df03
+!if VDC {
+        stx $df07
+        sty $df08
+        txa
+        bne +
+        tya
+        beq ++                  ; none
++       lda #$91                ; fetch, now
+        sta $df01
+++      rts
+} else {
+        stx rgn
+        sty rgn+1
+rg_l:   lda rgn+1              ; this part: all that's left, up to 3K
+        cmp #$0c
+        bcc +
+        lda #0
+        sta $df07
+        lda #$0c
+        sta $df08
+        lda rgn+1
+        sbc #$0c                ; (C=1)
+        sta rgn+1
+        bcs rg_go
++       lda rgn
+        ora rgn+1
+        beq ++                  ; none left
+        lda rgn
+        sta $df07
+        lda rgn+1
+        sta $df08
+        lda #0
+        sta rgn
+        sta rgn+1
+rg_go:
+-       lda $d012               ; line 250 (lines 256 on read 0-55)
+        cmp #250
+        bne -
+        lda RCR
+        and #$bf
+        sta RCR
+        lda #$91                ; fetch, now (the 8502 waits for it)
+        sta $df01
+        lda RCR
+        ora #$40
+        sta RCR
+        jmp rg_l
+++      rts
+}
+
+; At the start: the Command Interface ($C9 four times at $DF1D: not an
+; open bus by chance), anything going on aborted; then the places in
+; turn, /USB0/zx64/zx128.d64 first, for target 1 (CHANGE_DIR into the
+; d64); found: target 2 to its folder, uci 1, 3 if an REU answers (its
+; registers keep what they get).
+ufind:  ldx #4
+-       lda UCMD
+        cmp #$c9
+        bne uf_x
+        dex
+        bne -
+        jsr uabort
+        bcs uf_x
+uf_l:   lda #<ucd1              ; CHANGE_DIR /ROOT/zx64/zx128.d64
+        ldx #>ucd1
+        ldy #3
+        jsr usend
+        jsr usroot
+        lda #<udir
+        ldx #>udir
+        ldy #6                  ; "/zx64/"
+        jsr usend
+        lda #<(ubopen+3)        ; (the d64's name)
+        ldx #>(ubopen+3)
+        ldy #ubopene-ubopen-3
+        jsr usendc
+        bcc uf_got
+        ldx uroot               ; not there: the next place
+        lda uroots,x
+        sec
+        adc uroot
+        sta uroot
+        cmp #urootse-uroots
+        bcc uf_l
+uf_x:   rts
+uf_got: lda #<ucd2              ; target 2: CHANGE_DIR /ROOT/zx64
+        ldx #>ucd2
+        ldy #3
+        jsr usend
+        jsr usroot
+        lda #<udir
+        ldx #>udir
+        ldy #5
+        jsr usendc
+        lda #1
+        sta uci
+        ldx #$55
+        stx $df02
+        ldy #$aa
+        sty $df03
+        cpx $df02
+        bne +
+        cpy $df03
+        bne +
+        lda #3
+        sta uci
++       rts
+
+; The place (uroot's) into the command being built: its name.
+usroot: ldx uroot
+        lda uroots,x            ; its length, then its name
+        tay
+        txa
+        sec
+        adc #<uroots
+        ldx #>uroots
+        bcc +                   ; (the table may cross a page)
+        inx
++       jmp usend
+
+; Wait for the Command Interface to be idle: an abort first if it isn't
+; (a reply left half read). C=1: it doesn't get there (~0.8 s).
+uidle:  lda UCTL
+        and #$34
+        beq ++
+uabort: lda #$04                ; abort whatever was going on
+        sta UCTL
+        ldx #0
+        ldy #0
+-       lda UCTL
+        and #$34
+        beq +
+        dex
+        bne -
+        dey
+        bne -
+        sec
+        rts
++       lda #$08                ; clear an error
+        sta UCTL
+++      clc
+        rts
+
+; ubam: C=0 if the drive's disk is the d64 file as it is now, their 18/0
+; alike: the d64 file's (target 2, from $16500), read first, so the bus
+; is free for the drive's (U1 into a buffer, channel 3). Asked once a
+; command (ubst: 2 alike, 3 not). That U1 spins up a drive that has been
+; idle, about a second on the U2+'s 1571, so once they were alike
+; (ubok), until a write to the disk (SAVE, the monitor's W and @: they
+; clear ubok) only the drive's $1C is asked, by M-R: its DOS sets it
+; when the disk is changed (the Ultimate's mount, as a swap), any read
+; of the disk clears it. 0: the same disk, still alike. Only alike is
+; kept: after a SAVE the d64 file catches up a little later.
+ubam:   lda ubst
+        beq +
+        lsr
+        rts
++       lda ubok                ; alike last time: the disk changed since?
+        beq ub_full
+        lda #ubmre-ubmr         ; M-R $001C, one byte
+        ldx #<ubmr
+        ldy #>ubmr
+        +kern SETNAM
+        jsr open15
+        bcs +
+        ldx #15
+        +kern CHKIN
+        bcs +
+        +kern CHRIN
+        sta ubdiff
+        +kern CLRCHN
+        lda #15
+        +kern CLOSE
+        lda #$3e
+        sta CR
+        lda ubdiff
+        bne ub_full
+        clc                     ; not changed: alike
+        jmp ub_set
++       jsr close15
+ub_full:
+        lda #0
+        sta ubok
+        lda #<ubopen            ; OPEN_FILE (read) zx128.d64
+        ldx #>ubopen
+        ldy #ubopene-ubopen
+        jsr usendc
+        bcc +
+        jmp ub_no
++       lda #<useek             ; FILE_SEEK to 18/0
+        ldx #>useek
+        ldy #6
+        jsr usendc
+        bcs ub_clj
+        lda #<ubread            ; 256 bytes
+        ldx #>ubread
+        ldy #4
+        jsr usend
+        lda #$01
+        sta UCTL
+        jsr uwait               ; (they're in)
+ub_clj: bcs ub_cl
+        lda #3                  ; (3: no drive, unless the reads go)
+        sta ubdiff
+        lda #1
+        ldx #<ub_hash
+        ldy #>ub_hash
+        +kern SETNAM
+        lda #3
+        ldx dev
+        ldy #3
+        +kern SETLFS
+        +kern OPEN
+        bcs ub_k
+        lda #ub_u1e-ub_u1
+        ldx #<ub_u1
+        ldy #>ub_u1
+        +kern SETNAM
+        jsr open15
+        bcs ub_k
+        ldx #3
+        +kern CHKIN
+        bcs ub_k
+        lda #0
+        sta ubdiff
+        sta ubcnt
+-       +kern CHRIN
+        cmp UDATA
+        beq +
+        lda #1                  ; (a flag: a count could wrap at 256)
+        sta ubdiff
++       inc ubcnt
+        bne -
+ub_k:   +kern CLRCHN
+        lda #3
+        +kern CLOSE
+        jsr close15             ; (15 last: it closes all the drive's)
+        lda #$02                ; done with the file's 256
+        sta UCTL
+        lda ubdiff
+        cmp #1                  ; C=0: none differ
+        bcc +
+ub_cl:  sec
++       php
+        lda #<ubclose           ; CLOSE_FILE (target 2)
+        ldx #>ubclose
+        ldy #2
+        jsr usendc
+        plp
+        !byte $24               ; (BIT zp: skips the SEC)
+ub_no:  sec
+ub_set: lda #0                  ; ubok 1 if alike
+        rol
+        eor #1
+        sta ubok
+        eor #3                  ; kept: 2 alike, 3 not
+        sta ubst
+        lsr
+        rts
+
+; OPEN 15 on the drive with the name set (its command channel), C=1 if
+; it failed.
+open15: lda #15
+        ldx dev
+        ldy #15
+        +kern SETLFS
+        +kern OPEN
+        rts
+
+; CLRCHN, CLOSE 15, $FF00 $3E again.
+close15:
+        +kern CLRCHN
+        lda #15
+        +kern CLOSE
+        lda #$3e
+        sta CR
+        rts
+
+; The reply's next byte. C=1: no more. Data and state from one read of
+; the register: a part arriving between two reads would pass for "none
+; left, more to come" (accepted unread, so skipped) or "none left, the
+; last" (the file cut short). "None there" is read twice: the Ultimate
+; shows a new part's state a clock before its data. (uboot.asm's ubyte.)
+ubyte:  jsr uwait               ; not busy, or data there
+        bcs ++
+        lda UCTL
+        bmi +                   ; data there
+        lda UCTL                ; again, microseconds later
+        bmi +
+        and #$30
+        cmp #$30                ; a part read, more to come: on
+        bne ++
+        lda #$02
+        sta UCTL
+        bne ubyte
++       lda UDATA
+        clc
+        rts
+++      sec
+        rts
+
+; usend, then ucmd.
+usendc: jsr usend
+        jmp ucmd
+
+; Y bytes from A/X (low/high) into the command being built.
+usend:  sta UPTR
+        stx UPTR+1
+        sty ucnt
+        ldy #0
+-       cpy ucnt
+        beq +
+        lda (UPTR),y
+        sta UCMD
+        iny
+        bne -
++       rts
+
+; Wait while the Command Interface is busy with no data: C=0 when it
+; isn't. C=1 after ~6 s of CPU time busy: the Ultimate has gone quiet,
+; and from then on every wait gives up at once (udead): the drive then.
+uwait:  lda udead
+        bne +++
+        ldx #0
+        ldy #0
+        lda #6
+        sta ut
+-       lda UCTL
+        bmi ++
+        and #$30
+        cmp #$10
+        bne ++
+        dex
+        bne -
+        dey
+        bne -
+        dec ut
+        bne -
+        inc udead
++++     sec
+        rts
+++      clc
+        rts
+
+; Push the command built, wait for its reply: C=0 if its status is 00.
+; The reply's first 7 bytes in ubuf.
+ucmd:   lda #$01
+        sta UCTL
+        jsr uwait
+        bcc +
+        rts                     ; (C=1: no reply)
++       ldy #0
+-       lda UCTL
+        bpl +
+        lda UDATA
+        cpy #7
+        bcs -
+        sta ubuf,y
+        iny
+        bne -
++       ldx #0
+        stx ust
+        stx ust+1
+-       bit UCTL                ; the status's first two bytes
+        bvc +
+        lda USTAT
+        cpx #2
+        bcs -
+        sta ust,x
+        inx
+        bne -
++       lda #$02                ; done with it
+        sta UCTL
+        lda ust
+        cmp #'0'
+        bne +
+        lda ust+1
+        cmp #'0'
+        bne +
+        clc
+        rts
++       sec
+        rts
+
+; CLOSE_FILE (target 1).
+uclosef:
+        lda #<uclose
+        ldx #>uclose
+        ldy #2
+        jmp usendc
+
+ucd1:   !byte $01, $11, '/'     ; CHANGE_DIR, targets 1 and 2
+ucd2:   !byte $02, $11, '/'
+udir:   !text "/zx64/"
+uroots: !byte 4                 ; the places, as uboot.asm's: each its
+        !text "USB0"            ; name's length, then the name
+        !byte 4
+        !text "USB1"
+        !byte 4
+        !text "USB2"
+        !byte 2
+        !text "SD"
+urootse:
+uroot:  !byte 0
+uopen:  !byte $01, $02, $01     ; OPEN_FILE (read), then the name
+uprg:   !text ".prg"
+uread:  !byte $01, $04, $ff, $ff        ; READ_DATA, up to 64K
+uclose: !byte $01, $03
+ulreu:  !byte $01, $21, 0, 0, 0, 0, 0, 0, 1, 0  ; LOAD_REU to REU 0, up to 64K
+ubopen: !byte $02, $02, $01     ; target 2: OPEN_FILE (read) the d64
+!if VDC {
+        !text "zx128.d64"
+} else {
+        !text "zx128vic.d64"
+}
+ubopene:
+useek:  !byte $02, $06, $00, $65, $01, $00      ; FILE_SEEK to 18/0 ($16500)
+ubread: !byte $02, $04, $00, $01        ; READ_DATA, 256 bytes
+ubclose: !byte $02, $03
+ub_hash: !pet "#"
+ub_u1:  !pet "u1 3 0 18 0"
+ub_u1e:
+ubmr:   !pet "m-r"
+        !byte $1c, $00, $01
+ubmre:
+uci:    !byte 0                 ; ufind's: 1, the d64 found through the DOS;
+                                ; 3, and an REU (0: the drive only)
+udead:  !byte 0                 ; 1: the Ultimate stopped answering (uwait)
+ubst:   !byte 0                 ; ubam's answer this command: 0 not yet
+ubok:   !byte 0                 ; 1: alike when last read, no write since
+ufile:  !byte 0                 ; 1: this command's file came by the DOS
+ufail:  !byte 0                 ; (uget's) 1: it failed
+uaddr:  !word 0                 ; (uget's) its first two bytes
+rcnt:   !word 0
+!if VDC = 0 {
+rgn:    !word 0                 ; (rget's) bytes still to fetch
+}
+ucnt:   !byte 0
+ust:    !byte 0, 0
+ut:     !byte 0
+ubdiff: !byte 0
+ubcnt:  !byte 0
+ubuf:   !fill 7, 0              ; a reply's first bytes
+
 ; ---- SAVE: $4009 up to E_LINE as "@0:NAME" (an old one replaced), as
 ; zx64's dosave, the game patches out again first; then the drive asked
 ; whether it went well: a full or write-protected disk shows only there.
-dosave: jsr dbeg
+dosave: lsr ubok                ; (a write: ubam reads the BAM again)
+        jsr dbeg
         ldx #w_save-w_load
         jsr wrow
         lda #$80
@@ -1682,7 +2380,8 @@ dc_no:  lda #ST_ERR
 
 ; @: a DOS command (+2, +3; none: just the status), then the drive's
 ; status line at +$80 (dbuf). ST_ERR: no drive.
-docmd:  lda MBC+2
+docmd:  lsr ubok                ; (a DOS command may write: as SAVE)
+        lda MBC+2
         ldx #<(MBC+3)
         ldy #>(MBC+3)
         jsr dsread
@@ -1698,6 +2397,7 @@ docmd:  lda MBC+2
 ; bank 1's $0000-$01FF meanwhile (mon_6510), and $FF00-$FF04 reads as the
 ; MMU's registers.
 dowrite:
+        lsr ubok                ; (as SAVE)
         jsr wopen
         bcs dodirc
         lda MBC+$22
@@ -1740,6 +2440,8 @@ dbeg:   lda #>MBOX
         sta quiet               ; mon_up): nothing drawn, no status read
         lda #0
         sta kstop
+        sta ubst                ; (ubam asks again)
+        sta ufile
         lda MBC
         cmp #CMD_ROM
         beq +
@@ -1829,11 +2531,7 @@ ds_x:   sec
 ; The drive's error channel opened with the command A, X/Y (none: A 0),
 ; its line read (dbuf, dlen). C=1: no drive.
 dsread: +kern SETNAM
-        lda #15
-        ldx dev
-        ldy #15
-        +kern SETLFS
-        +kern OPEN
+        jsr open15
         bcs ds_no
         ldx #15
         +kern CHKIN

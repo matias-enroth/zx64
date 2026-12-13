@@ -28,6 +28,10 @@
 #                     or cartridge (build/obj/zx128vic-vice.crt), no disk
 #   make jtest        build/jtest.prg, the JiffyDOS probe (not on the d64:
 #                     put it on a disk with zx64's files, LOAD and RUN)
+#   make ultimate     build/zx64-ultimate.zip: a folder zx64 with zx64.d64
+#                     and zx64.cfg, for the top of a C64 Ultimate's USB
+#                     stick or SD card (the boot then reads zx64 through
+#                     the Ultimate's DOS; extras/ultimate/README.md)
 #   make memtest128   build/memtest128.d64, a VDC RAM and REU test for the
 #                     C128 (extras/memtest128/README.md), and memtest128f.d64, the
 #                     same with planted errors
@@ -49,7 +53,7 @@ ZX128VIC := build/zx128vic.d64 build/zx128vic.rom build/zx128vic.crt build/obj/z
 
 all: build/zx64.d64 $(ZX128) $(ZX128VIC)
 
-SHARED := z80/kbd.inc z80/irq.inc z80/msgx.inc z80/rompatch.inc z80/reset.inc z80/romkbd.inc z80/loadsave.inc z80/setname.inc z80/vars.inc z80/bp.inc
+SHARED := z80/kbd.inc z80/joyteach.inc z80/irq.inc z80/msgx.inc z80/rompatch.inc z80/reset.inc z80/romkbd.inc z80/loadsave.inc z80/setname.inc z80/vars.inc z80/bp.inc z80/d2ret.inc
 
 build/zx64.d64: z80/zx64.asm z80/vicpic.inc z80/mon.asm z80/hw64.inc $(SHARED) c64/boot.asm c64/stub.asm c64/jcore.asm tools/build.py extras/zxbasic/zxbasic.py tools/pcheck.py $(wildcard progs/*.bas progs/*.asm) $(wildcard $(ROM)) $(wildcard games) $(GAMES) $(P)
 	$(PYTHON) tools/build.py --target zx64 $(ROM) $(GAMES) $(P)
@@ -58,17 +62,22 @@ build/zx64.d64: z80/zx64.asm z80/vicpic.inc z80/mon.asm z80/hw64.inc $(SHARED) c
 # zx128's, order only: both write build/obj's generated .inc files). Before
 # zx128's rule: build/zx128%rom matches build/zx128vic.rom too (the stem
 # "vic."), and make 3.81 takes the first pattern rule that fits
-build/zx128vic%d64 build/zx128vic%rom build/zx128vic%crt build/obj/zx128vic-vice%crt: z80/zx128vic.asm z80/hwvic128.inc z80/mon.asm z80/monvic.inc z80/monin.inc z80/mon6510.inc z80/io128.inc z80/k2scan.inc z80/k2mon.inc z80/call128.inc z80/com128.inc z80/vidpal.inc z80/vicpic.inc $(SHARED) c128/boot128.asm c128/from.asm tools/build.py extras/zx0/zx0.py extras/zxbasic/zxbasic.py $(wildcard progs/*.bas progs/*.asm) $(wildcard $(ROM)) $(wildcard games) $(GAMES) $(P) | build/zx128.d64
+build/zx128vic%d64 build/zx128vic%rom build/zx128vic%crt build/obj/zx128vic-vice%crt: z80/zx128vic.asm z80/hwvic128.inc z80/mon.asm z80/monvic.inc z80/monin.inc z80/mon6510.inc z80/io128.inc z80/k2scan.inc z80/k2mon.inc z80/call128.inc z80/com128.inc z80/vidpal.inc z80/vicpic.inc $(SHARED) c128/boot128.asm c128/from.asm c128/uboot.asm tools/build.py extras/zx0/zx0.py extras/zxbasic/zxbasic.py $(wildcard progs/*.bas progs/*.asm) $(wildcard $(ROM)) $(wildcard games) $(GAMES) $(P) | build/zx128.d64
 	$(PYTHON) tools/build.py --target zx128vic $(ROM) $(GAMES) $(P)
 
 # after zx64's (order only): both write build/obj's generated .inc files,
 # so make -j mustn't run them at once. One run makes all four of ZX128
 # (the function ROM, its two .crt files): a pattern rule (the stem is the
 # "."), so make runs it once for them all, and again if any is missing
-build/zx128%d64 build/zx128%rom build/zx128%crt build/obj/zx128-vice%crt: z80/zx128.asm z80/mon.asm z80/monvdc.inc z80/monin.inc z80/mon6510.inc z80/hw128.inc z80/io128.inc z80/k2scan.inc z80/k2mon.inc z80/call128.inc z80/com128.inc z80/vidpal.inc z80/vdcpic.inc z80/vdccore.inc z80/vdclock.inc z80/panel.inc z80/panelhi.inc $(SHARED) c128/boot128.asm c128/from.asm tools/build.py extras/zx0/zx0.py extras/zxbasic/zxbasic.py $(wildcard progs/*.bas progs/*.asm) $(wildcard $(ROM)) $(wildcard games) $(GAMES) $(P) | build/zx64.d64
+build/zx128%d64 build/zx128%rom build/zx128%crt build/obj/zx128-vice%crt: z80/zx128.asm z80/mon.asm z80/monvdc.inc z80/monin.inc z80/mon6510.inc z80/hw128.inc z80/io128.inc z80/k2scan.inc z80/k2mon.inc z80/call128.inc z80/com128.inc z80/vidpal.inc z80/vdcpic.inc z80/vdccore.inc z80/vdclock.inc z80/panel.inc z80/panelhi.inc $(SHARED) c128/boot128.asm c128/from.asm c128/uboot.asm tools/build.py extras/zx0/zx0.py extras/zxbasic/zxbasic.py $(wildcard progs/*.bas progs/*.asm) $(wildcard $(ROM)) $(wildcard games) $(GAMES) $(P) | build/zx64.d64
 	$(PYTHON) tools/build.py --target zx128 $(ROM) $(GAMES) $(P)
 
+# make test: all of the checks below, spread over the cores (tools/testpar.py;
+# JOBS=n for fewer); make test-serial: one after another, as it was
 test: build/zx64.d64 $(ZX128) $(ZX128VIC)
+	$(PYTHON) tools/testpar.py $(if $(JOBS),-j $(JOBS))
+
+test-serial: build/zx64.d64 $(ZX128) $(ZX128VIC)
 	$(PYTHON) tools/build.py --check-zx64
 	$(PYTHON) tools/simulate.py
 	$(PYTHON) tools/sim128.py
@@ -96,6 +105,11 @@ vice128vicrom: build/zx128vic.rom
 vice128viccrt: build/obj/zx128vic-vice.crt
 	$(X128) -40col -cartcrt build/obj/zx128vic-vice.crt
 
+ultimate: build/zx64-ultimate.zip
+
+build/zx64-ultimate.zip: build/zx64.d64 extras/ultimate/zx64.cfg tools/ultzip.py
+	$(PYTHON) tools/ultzip.py
+
 jtest: build/jtest.prg
 
 build/jtest.prg: extras/jtest/jtest.asm c64/jcore.asm
@@ -117,4 +131,4 @@ build/memtest128f.d64: extras/memtest128/memtest128.asm
 clean:
 	rm -rf build
 
-.PHONY: all test vice vice128 vice128rom vice128crt vice128vic vice128vicrom vice128viccrt jtest memtest128 clean
+.PHONY: all test test-serial ultimate vice vice128 vice128rom vice128crt vice128vic vice128vicrom vice128viccrt jtest memtest128 clean

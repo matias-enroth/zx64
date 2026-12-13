@@ -33,6 +33,12 @@ vic_wr:  macro reg
         pop bc
         endm
 
+FRFLAG:  equ $19                ; $D019 for rompatch.inc's frame
+fr_tickz: macro                 ; (rompatch.inc's frame: IN sets the flags)
+        ld a,(de)
+        cp c
+        endm
+
 cia1_rd: macro reg
         push bc
         ld bc,CIA1+reg
@@ -99,4 +105,11 @@ kbd_more: macro                 ; (BC, DE and HL too: k2scan.inc)
 ; cursor keys into its kmat as the C64's keys (k2mon.inc, in the monitor)
 kscan_more: macro
         call k2mon
+        endm
+
+; (hw64.inc's) zx64 moves its cold code to its second area; both C128
+; builds keep it in their cores, where the shared includes have it, so
+; hfit, before each block of it, is nothing here
+COLDHI:  equ 0
+hfit:    macro hf_n
         endm

@@ -2,7 +2,8 @@
 ; the other shared includes use: zx128 has them all too (some, as bpcnt
 ; and scheme, only for what zx64 has). Includes the
 ; tables tools/build.py writes to build/obj: keychr.inc, zx2pet.inc,
-; msgs.inc, keymap.inc, kshift.inc.
+; msgs.inc, keymap.inc, kshift.inc (zx64 has the first three in its
+; second area: COLDHI).
 
 ; ---------------------------------------------------------------- data
 tick:     db 0                  ; frames seen, low byte
@@ -34,7 +35,9 @@ f3on:     db 0                  ; F3 down: 1, held a second: 2
 f3t0:     db 0                  ; tick as F3 went down
 f3old:    db 0                  ; joyidx before it
 teaching: db 0                  ; hold F3 is asking for keys
+        if COLDHI = 0           ; (zx64: these three in its second area)
         include "keychr.inc"
+        endif
 hello:    db 1                  ; the version not shown yet
 ramtops:  dw $43FF,$7FFF,$BFFF  ; the last byte of RAM for each
 ovl:      db 0                  ; frames the message stays on the top row
@@ -44,9 +47,11 @@ kq_out:   db 0
 kpup:     db 0                  ; kprev is all up
 kand:     db $FF                ; the rows ANDed, for KALL
 kprev:    db $FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF  ; the ZX81 rows at the last scan
+        if COLDHI = 0
 zx2pet:                         ; ZX81 code 0-27 -> PETSCII
         include "zx2pet.inc"
         include "msgs.inc"
+        endif
 keymap:
         include "keymap.inc"
 kshtab:                         ; (kshift)
